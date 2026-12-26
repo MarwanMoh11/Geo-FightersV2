@@ -31,7 +31,10 @@
     if (!dir) return;
     e.preventDefault();
     const i = options.findIndex((o) => o.value === value);
-    pick(options[(i + dir + options.length) % options.length].value);
+    const next = (i + dir + options.length) % options.length;
+    const buttons = (e.currentTarget as HTMLElement).parentElement?.querySelectorAll('button');
+    pick(options[next].value);
+    buttons?.[next]?.focus();
   }
 </script>
 

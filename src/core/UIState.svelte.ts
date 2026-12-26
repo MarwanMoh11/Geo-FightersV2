@@ -1,48 +1,72 @@
-import type { WeaponSlot, PassiveSlot } from './world';
+import type { RunRecord } from './runHistory';
+import type { Launch } from './net/launch';
+import type { QuestReward } from './quests';
+import type { ArenaId } from './LevelData';
+import type { Poi } from '../systems/WayfindingSystem';
+import { xpToAdvance } from './XPManager';
+import type { Entity, WeaponSlot, PassiveSlot } from './world';
 import type { ExploitDef } from './ExploitRegistry';
 import type { UpgradeOption } from '../systems/UpgradeSystem';
-import { CORRUPTION_DEFAULT } from './corruption';
-import { getShopDefaults } from './ShopRegistry';
+import { CHARACTER_IDS } from '../../shared/protocol.js';
+import { CORRUPTION_DEFAULT, CORRUPTION_MAX } from './corruption';
+import { getShopDefaults, purgeSlots, SHOP_TRACKS } from './ShopRegistry';
+import { getBaseWeapons } from './WeaponRegistry';
+import { PASSIVES } from './PassiveRegistry';
+import { readJson, readLocal, readRecord, savedIds, savedNumber, writeLocal } from './storage';
 
-const isClient = typeof window !== 'undefined';
-
-function getLocalVal<T>(key: string, fallback: T): T {
-  if (!isClient) return fallback;
-  try {
-    const val = localStorage.getItem(key);
-    if (val === null) return fallback;
-    return JSON.parse(val) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-/**
- * Best-effort localStorage write. Older iOS Safari (private mode, low
- * storage, some webviews) THROWS on setItem — and a throw inside a tap
- * handler kills everything after it, which read as "menu buttons don't
- * work" on old iPhones. Pass the exact string you would have passed to
- * localStorage.setItem.
- */
 export function saveLocal(key: string, value: string): void {
-  if (!isClient) return;
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    /* storage unavailable — play on without persistence */
-  }
+  writeLocal(key, value);
 }
 
 function getUpgradeDefaults(): Record<string, number> {
-  // Defaults come from the catalogue so a new track is playable the moment it
-  // is added there, and an old save simply reads 0 for anything it predates.
-  const saved = getLocalVal<Record<string, number>>('geo_permanent_upgrades', {});
-  return { ...getShopDefaults(), ...saved };
+  const saved = readRecord('geo_permanent_upgrades');
+  const ranks = getShopDefaults();
+  for (const track of SHOP_TRACKS) {
+    ranks[track.id] = Math.trunc(savedNumber(saved[track.id], 0, 0, track.max));
+  }
+  return ranks;
 }
+
+function getPurgedUpgrades(ranks: Record<string, number>): string[] {
+  const slots = purgeSlots(ranks);
+  if (!slots) return [];
+  const candidates = [...getBaseWeapons(), ...Object.values(PASSIVES)].map((item) => item.id);
+  return savedIds(readJson('geo_purged_upgrades'), candidates).slice(0, slots);
+}
+
+function getSelectedCharacter(): string {
+  const id = readJson('geo_selected_character');
+  return typeof id === 'string' && CHARACTER_IDS.includes(id) ? id : 'cypher';
+}
+
+function getSavedServer(): string {
+  const raw = readLocal('geo_server_url')?.trim();
+  if (!raw) return '';
+  try {
+    const url = new URL(raw);
+    if (url.username || url.password) return '';
+    if (
+      url.protocol === 'https:' ||
+      (url.protocol === 'http:' && window.location.protocol !== 'https:')
+    ) {
+      return url.origin;
+    }
+  } catch {
+    // Forget an invalid override so the default party server is usable.
+  }
+  return '';
+}
+
+const permanentUpgrades = getUpgradeDefaults();
+
+export type CacheRarity = NonNullable<Entity['chestRarity']>;
+export type CacheReward = { name: string; icon: string; detail: string };
+type CacheNotice = CacheReward & { rarity: CacheRarity; index: number; count: number };
 
 export const uiState = $state({
   // Persistent Progression & Customization
-  credits: getLocalVal('geo_credits', 0),
+  arenaId: 'pit' as ArenaId,
+  credits: Math.trunc(savedNumber(readJson('geo_credits'))),
   creditsCollected: 0,
   /** Payout breakdown for the run that just ended (set by bankRunCredits). */
   lastPayout: { collected: 0, bonus: 0, total: 0 },
@@ -52,8 +76,8 @@ export const uiState = $state({
    * reset by the next bankRunCredits — one double per run, always.
    */
   payoutDoubled: false,
-  selectedCharacter: getLocalVal<string>('geo_selected_character', 'cypher'),
-  permanentUpgrades: getUpgradeDefaults(),
+  selectedCharacter: getSelectedCharacter(),
+  permanentUpgrades,
   showGrimoire: false,
 
   // Run Specific Defrag Modifiers
@@ -66,7 +90,7 @@ export const uiState = $state({
    * bannedUpgradeIds (one run) this persists, and is what makes a bad-roll run
    * recoverable across the whole save rather than only after it has gone wrong.
    */
-  purgedUpgradeIds: getLocalVal<string[]>('geo_purged_upgrades', []) as string[],
+  purgedUpgradeIds: getPurgedUpgrades(permanentUpgrades),
 
   // Active Overload Ability
   overloadCharge: 0,
@@ -77,10 +101,11 @@ export const uiState = $state({
   // Player Stats
   health: { current: 100, max: 100 },
   xp: 0,
-  xpMax: 100,
+  xpMax: xpToAdvance(1),
   level: 1,
   score: 0,
   kills: 0,
+  lastRun: null as RunRecord | null,
 
   // Inventory
   weaponSlots: [] as WeaponSlot[],
@@ -96,7 +121,7 @@ export const uiState = $state({
    * fast tap from starting a run into a world whose walls have no colliders.
    */
   engineReady: false,
-  exploitsRevealed: getLocalVal('geo_exploits_revealed', false),
+  exploitsRevealed: readJson('geo_exploits_revealed') === true,
   exploitTutorial: null as null | {
     name: string;
     icon: string;
@@ -125,7 +150,7 @@ export const uiState = $state({
   // UI Visibility
   showSettings: false,
   showUpgrade: false,
-  activeSettingsTab: 'audio' as 'audio' | 'display' | 'gameplay',
+  activeSettingsTab: 'audio' as 'audio' | 'display' | 'gameplay' | 'profile',
   upgradeChoices: [] as UpgradeOption[],
 
   // Multiplayer
@@ -135,24 +160,35 @@ export const uiState = $state({
   networkStatus: 'disconnected' as
     | 'disconnected'
     | 'connecting'
+    | 'reconnecting'
     | 'in_lobby'
     | 'connected'
     | 'waiting_for_players',
+  networkError: '',
+  joiningCode: '',
+  launch: null as Launch | null,
+  networkRecovery: '',
+  rejoinSeconds: 0,
+  canRematch: false,
   peerId: '',
   remotePlayersCount: 0,
-  customServerUrl:
-    typeof window !== 'undefined' ? localStorage.getItem('geo_server_url') || '' : '',
+  customServerUrl: getSavedServer(),
 
   // Chosen display name (persisted), used as this player's name in multiplayer
-  playerName: typeof window !== 'undefined' ? localStorage.getItem('geo_player_name') || '' : '',
+  playerName: Array.from((readLocal('geo_player_name') ?? '').trim().replace(/\s+/g, ' '))
+    .slice(0, 12)
+    .join(''),
 
   // Party lobby roster (pre-game): who's in, chosen characters, ready states
   lobby: {
     players: [] as {
       connectionId: string;
+      slot?: number; // Older room servers supply only join order.
       name: string;
       character: string;
       ready: boolean;
+      online?: boolean;
+      reservation?: number;
       isHost: boolean;
     }[],
     started: false,
@@ -162,12 +198,14 @@ export const uiState = $state({
   // and the end-of-run scoreboard
   party: [] as {
     connectionId: string;
+    badge: { number: number; color: string };
     name: string;
     hp: number;
     maxHp: number;
     level: number;
     kills: number;
     dead: boolean;
+    away?: boolean;
     revivePct: number; // 0-100 while being revived
     character: string;
     isLocal: boolean;
@@ -177,6 +215,7 @@ export const uiState = $state({
   // Settings
   fps: 60,
   showFps: false,
+  usingGamepad: false,
 
   // Anomalies
   insideOverclockZone: false,
@@ -253,6 +292,13 @@ export const uiState = $state({
   // Brief enter/exit transition overlay (driven by DiveHUD CSS animation)
   diveTransition: null as null | 'enter' | 'exit',
   // NEON SURGE event: double XP inside this district rect while it ticks
+  waypoint: null as Poi | null,
+  hazardWarning: '',
+  uplink: null as null | { x: number; z: number; percent: number; seconds: number; count: number },
+  uplinksSecured: 0,
+  squadPings: [] as { id: string; x: number; z: number; down: boolean; expires: number }[],
+  // null means manual controls. An empty id requests an ally on the next input frame.
+  rescueTarget: null as string | null,
   neonSurge: null as {
     name: string;
     x1: number;
@@ -283,6 +329,7 @@ export const uiState = $state({
   // best measured P2P round-trip in ms (-1 = unknown).
   netTransport: 'relay' as 'relay' | 'p2p' | 'mixed',
   netRtt: -1,
+  relayRtt: -1,
   // True when the P2P link had to go through a TURN relay (CGNAT / symmetric
   // NAT). Surfaced in the HUD net chip so a TURN outage is visible rather than
   // showing up as "some players just can't connect".
@@ -293,7 +340,9 @@ export const uiState = $state({
   // force everyone onto 5; bumping to v3 retires those fives symmetrically, so
   // returning players land on the new default instead of keeping a dial they
   // never chose. Anyone who wants pressure raises it and that choice sticks.
-  corruption: getLocalVal('geo_corruption_v3', CORRUPTION_DEFAULT),
+  corruption: Math.trunc(
+    savedNumber(readJson('geo_corruption_v3'), CORRUPTION_DEFAULT, 0, CORRUPTION_MAX),
+  ),
 
   // FLUX Chaos Surge: which effect the roulette rolled ('' = none active)
   fluxEffect: '' as '' | 'nuke' | 'frenzy' | 'heal' | 'gold',
@@ -301,19 +350,21 @@ export const uiState = $state({
   // Data protocol (run modifier picked at run start)
   activeProtocolId: '' as string,
   showProtocolChoice: false,
+  showProtocolTip: false,
   protocolChoices: [] as string[], // protocol ids offered
 
   // Kill combo + callouts
   combo: 0,
-  comboTimer: 0,
+  menuShield: 0,
   bestCombo: 0,
   callout: '', // transient HUD announcement ("COMBO x100", "BOSS INBOUND")
   calloutSeq: 0, // increments to restart the animation
 
-  // Chest ceremony
+  // Solo pauses for a ceremony. A live party reads its rewards while moving.
   showChestCeremony: false,
-  chestRewards: [] as { name: string; icon: string; detail: string }[],
-  chestRarity: 'common' as 'common' | 'uncommon' | 'rare' | 'epic',
+  chestRewards: [] as CacheReward[],
+  chestRarity: 'common' as CacheRarity,
+  cacheFeed: [] as CacheNotice[],
 
   // Endless mode (after victory)
   showVictoryChoice: false,
@@ -321,6 +372,8 @@ export const uiState = $state({
 
   // Daily run
   isDailyRun: false,
+  lastDailyScore: null as number | null,
+  questRewards: [] as QuestReward[],
 
   // PWA / install
   canInstall: false,

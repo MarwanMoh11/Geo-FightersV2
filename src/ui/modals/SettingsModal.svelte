@@ -1,38 +1,48 @@
 <script lang="ts">
+  import { tabKeys } from '../controls/tabKeys';
+  const id = $props.id();
   import { uiState } from '../../core/UIState.svelte.ts';
   import {
     getSettings,
-    setSetting,
-    resetSettings,
+    onSettingsChange,
+    setSetting as updateSetting,
+    resetSettings as reset,
     type GameSettings,
   } from '../../core/SettingsManager';
   import Modal from '../Modal.svelte';
   import Toggle from '../controls/Toggle.svelte';
   import Segmented from '../controls/Segmented.svelte';
   import Slider from '../controls/Slider.svelte';
+  import ProfileTransfer from './ProfileTransfer.svelte';
   import SettingRow from '../controls/SettingRow.svelte';
 
   let settings = $state(getSettings());
 
-  function updateSetting<K extends keyof GameSettings>(key: K, value: GameSettings[K]) {
-    setSetting(key, value);
-    settings = getSettings(); // Sync local state
-  }
+  // Other surfaces can update a preference while this modal is closed.
+  $effect(() => onSettingsChange((next) => (settings = next)));
 
   function close() {
     uiState.showSettings = false;
-  }
-
-  function reset() {
-    resetSettings();
-    settings = getSettings();
   }
 
   const TABS = [
     { id: 'audio', label: 'Audio' },
     { id: 'display', label: 'Display' },
     { id: 'gameplay', label: 'Controls' },
+    { id: 'profile', label: 'Profile' },
   ] as const;
+
+  const PAD_CONTROLS = [
+    ['Stick / D-pad', 'Move or navigate with the left stick or D-pad'],
+    ['A', 'Confirm or use a charged Overclock'],
+    ['B', 'Go back or eject'],
+    ['X', 'Jack in at a door'],
+    ['RB', 'Attempt a harder breach'],
+    ['LB', 'Use a skeleton key'],
+    ['Y', 'Ping your squad'],
+    ['Start', 'Pause or resume'],
+    ['LB / RB', 'Cycle through menu actions and sliders'],
+  ];
 
   const QUALITY_HINT: Record<string, string> = {
     auto: 'Adapts resolution automatically to keep the game smooth on any device.',
@@ -65,6 +75,10 @@
       <button
         class="ui-tab"
         role="tab"
+        id="{id}-tab-{tab.id}"
+        aria-controls="{id}-content"
+        tabindex={uiState.activeSettingsTab === tab.id ? 0 : -1}
+        onkeydown={tabKeys}
         aria-selected={uiState.activeSettingsTab === tab.id}
         onclick={() => (uiState.activeSettingsTab = tab.id)}
       >
@@ -73,7 +87,13 @@
     {/each}
   </div>
 
-  <div class="tab-body">
+  <div
+    class="tab-body"
+    id="{id}-content"
+    role="tabpanel"
+    aria-labelledby="{id}-tab-{uiState.activeSettingsTab}"
+    tabindex="0"
+  >
     {#if uiState.activeSettingsTab === 'audio'}
       <SettingRow layout="stack">
         <Slider
@@ -91,6 +111,15 @@
           value={settings.musicVolume}
           display={`${settings.musicVolume}%`}
           oninput={(v) => updateSetting('musicVolume', v)}
+        />
+      </SettingRow>
+      <SettingRow layout="stack">
+        <Slider
+          id="sfxVol"
+          label="Sound effects"
+          value={settings.sfxVolume}
+          display={`${settings.sfxVolume}%`}
+          oninput={(v) => updateSetting('sfxVolume', v)}
         />
       </SettingRow>
       <SettingRow label="Music" hint="Turn the soundtrack off without muting effects.">
@@ -133,6 +162,40 @@
           onchange={(v) => updateSetting('fpsLimit', v as GameSettings['fpsLimit'])}
         />
       </SettingRow>
+      <SettingRow layout="stack" hint="Zoom in to see your fighter, or out for more of the arena.">
+        <Slider
+          id="cameraZoom"
+          label="Camera zoom"
+          min={85}
+          max={120}
+          step={5}
+          value={settings.cameraZoom}
+          display={`${settings.cameraZoom}%`}
+          oninput={(v) => updateSetting('cameraZoom', v)}
+        />
+      </SettingRow>
+      <SettingRow
+        label="Reduce motion"
+        hint="Limit camera movement, particles and interface animation. Also follows your device settings."
+      >
+        <Toggle
+          id="reduceMotion"
+          label="Reduce motion"
+          checked={settings.reduceMotion}
+          onchange={(v) => updateSetting('reduceMotion', v)}
+        />
+      </SettingRow>
+      <SettingRow
+        label="Reduce flashes"
+        hint="Turn off bloom and hit flashes. Dim blasts and friendly fire while keeping attack warnings visible."
+      >
+        <Toggle
+          id="reduceFlashes"
+          label="Reduce flashes"
+          checked={settings.reduceFlashes}
+          onchange={(v) => updateSetting('reduceFlashes', v)}
+        />
+      </SettingRow>
       <SettingRow label="Show FPS counter" hint="Live frame-rate readout in the corner.">
         <Toggle
           id="fpsToggle"
@@ -141,7 +204,51 @@
           onchange={(v) => updateSetting('showFps', v)}
         />
       </SettingRow>
+    {:else if uiState.activeSettingsTab === 'profile'}
+      <SettingRow
+        layout="stack"
+        label="Public leaderboard"
+        hint={settings.scoreSharing === 'off'
+          ? 'Keep new scores on this device. Existing public entries stay on the board.'
+          : settings.scoreSharing === 'anonymous'
+            ? 'Post runs of 30 seconds or more as ANON. Your squad still sees your callsign.'
+            : 'Post runs of 30 seconds or more with your callsign, fighter and run stats.'}
+      >
+        <Segmented
+          id="score-sharing"
+          label="Score sharing"
+          value={settings.scoreSharing}
+          options={[
+            { value: 'off', label: 'Off' },
+            { value: 'anonymous', label: 'Anonymous' },
+            { value: 'named', label: 'Callsign' },
+          ]}
+          onchange={(v) => updateSetting('scoreSharing', v)}
+        />
+      </SettingRow>
+      <ProfileTransfer />
     {:else if uiState.activeSettingsTab === 'gameplay'}
+      <SettingRow
+        label="Auto-pick upgrades"
+        layout="stack"
+        hint={settings.upgradeAssist === 'manual'
+          ? 'Choose each upgrade yourself.'
+          : settings.upgradeAssist === 'owned'
+            ? 'Level your current equipment when offered. You choose new gear.'
+            : 'Choose from your three cards, prioritizing evolution pairs and emergency heals.'}
+      >
+        <Segmented
+          id="assist"
+          label="Auto-pick upgrades"
+          value={settings.upgradeAssist}
+          options={[
+            { value: 'manual', label: 'Off' },
+            { value: 'owned', label: 'Owned' },
+            { value: 'all', label: 'All' },
+          ]}
+          onchange={(v) => updateSetting('upgradeAssist', v)}
+        />
+      </SettingRow>
       <SettingRow label="Damage numbers" hint="Show the damage each hit deals.">
         <Toggle
           id="dmgNumToggle"
@@ -174,7 +281,19 @@
             onchange={(v) => updateSetting('invertControls', v)}
           />
         </SettingRow>
-      {:else}
+      {/if}
+      {#if uiState.usingGamepad}
+        <div class="keymap">
+          <h3 class="keymap-title">Controller</h3>
+          {#each PAD_CONTROLS as [button, action] (button)}
+            <div class="keymap-row">
+              <span class="keys"><kbd class="kbd">{button}</kbd></span>
+              <span class="keymap-desc">{action}</span>
+            </div>
+          {/each}
+          <p class="keymap-note">Text entry or starting audio may need a keyboard or a tap.</p>
+        </div>
+      {:else if !isTouch}
         <!-- Keyboard players get the actual key map instead of touch options
              that do nothing on their device. -->
         <div class="keymap">
@@ -196,10 +315,18 @@
             <span class="keymap-desc">Interact — breach a node you're standing at</span>
           </div>
           <div class="keymap-row">
+            <span class="keys"><kbd class="kbd">Q</kbd><kbd class="kbd">F</kbd></span>
+            <span class="keymap-desc">Risk a harder hack or use a skeleton key</span>
+          </div>
+          <div class="keymap-row">
+            <span class="keys"><kbd class="kbd">G</kbd></span>
+            <span class="keymap-desc">Ping your squad</span>
+          </div>
+          <div class="keymap-row">
             <span class="keys"><kbd class="kbd">ESC</kbd></span>
             <span class="keymap-desc">Pause and resume</span>
           </div>
-          <p class="keymap-note">Aiming and firing are automatic — you only steer.</p>
+          <p class="keymap-note">Aim and fire are automatic. Standard controllers are supported.</p>
         </div>
       {/if}
     {/if}
@@ -212,6 +339,17 @@
 </Modal>
 
 <style>
+  @media (max-width: 500px) {
+    .ui-tabs {
+      gap: 0.1rem;
+    }
+    .ui-tab {
+      padding: 0 0.12rem;
+      font-size: clamp(0.58rem, 2.75vw, 0.73rem);
+      letter-spacing: 0.04em;
+    }
+  }
+
   .tab-body {
     margin-top: var(--sp-4);
     display: flex;

@@ -1,3 +1,4 @@
+import { chestArt } from './lootArt';
 /**
  * ChestSystem - Chest spawning, collection, and evolution resolution
  *
@@ -9,14 +10,17 @@
  */
 
 import * as THREE from 'three';
-import { world } from '../core/world';
+import { world, type Entity } from '../core/world';
 import { scanForEvolutions, selectEvolution } from '../core/EvolutionRegistry';
-import { WEAPONS, getWeaponStatsAtLevel } from '../core/WeaponRegistry';
+import { WEAPONS, canLevelUp } from '../core/WeaponRegistry';
+import { syncWeapons } from '../core/loadout';
+import { choosing, awardCredits } from './CombatPlayers';
+import { controlsEnabled } from './InputSystem';
 import { applyRandomChestRewards } from './UpgradeSystem';
 import { playChestOpen } from '../core/audio';
 import { recordChestOpened, recordEvolution } from '../core/ProgressManager';
-import { uiState, showToast } from '../core/UIState.svelte.ts';
-import { spawnCredit } from '../core/factories';
+import { uiState, showToast, type CacheRarity, type CacheReward } from '../core/UIState.svelte';
+import { canLevelUpPassive } from '../core/PassiveRegistry';
 import { haptics } from '../core/haptics';
 import { dlog } from '../core/debug';
 import { sendDirectEvent, broadcastGameEvent } from '../core/network';
@@ -34,8 +38,12 @@ let gameTime = 0;
 /**
  * Reset the in-game clock to zero for a fresh run.
  */
-export function resetGameTime() {
-  gameTime = 0;
+export function resetGameTime(time = 0, chestCooldown = 0) {
+  gameTime = time;
+  const remaining = Number.isFinite(chestCooldown)
+    ? Math.max(0, Math.min(ELITE_CHEST_COOLDOWN, chestCooldown))
+    : 0;
+  lastChestDropTime = time > 0 || remaining > 0 ? time - ELITE_CHEST_COOLDOWN + remaining : -999;
 }
 
 /**
@@ -57,12 +65,16 @@ const ELITE_CHEST_COOLDOWN = 20; // seconds between standard-elite chests
 
 let lastChestDropTime = -999;
 
+export function getChestCooldown() {
+  return Math.max(0, ELITE_CHEST_COOLDOWN - (gameTime - lastChestDropTime));
+}
+
 /**
  * Rarity scales with run time (fewer chests late, but better ones) and is
  * nudged by luck and corruption. Early: mostly common/uncommon. Past 6:00:
  * mostly rare with a real epic chance.
  */
-export function rollChestRarity(luck: number = 1): 'common' | 'uncommon' | 'rare' | 'epic' {
+export function rollChestRarity(luck = 1): CacheRarity {
   const t = gameTime;
   let epicChance: number;
   let rareChance: number;
@@ -109,24 +121,12 @@ export function registerGuaranteedChestDrop(): void {
 }
 
 // --- SHARED RESOURCES ---
-const chestGeometry = new THREE.BoxGeometry(0.8, 0.6, 0.5);
-// Rarity colors: brown = common (1 drop), blue = uncommon (2 drops),
-// purple = rare (3 drops), gold emissive = epic (5 drops, jackpot).
-const chestMaterials = {
-  common: new THREE.MeshBasicMaterial({ color: 0x8b5e3c }), // Brown crate
-  uncommon: new THREE.MeshBasicMaterial({ color: 0x44aaff }), // Blue loot box
-  rare: new THREE.MeshBasicMaterial({ color: 0xb44dff }), // Purple loot box
-  epic: new THREE.MeshStandardMaterial({
-    color: 0xffcc00,
-    roughness: 0.2,
-    metalness: 0.9,
-    emissive: 0xffaa00,
-    emissiveIntensity: 0.6,
-  }),
-};
-
+const jackpotRing = new THREE.RingGeometry(0.6, 0.7, 32);
+const evolutionRing = new THREE.RingGeometry(0.5, 2, 32);
 // --- REUSABLE VECTORS ---
 const _dir = new THREE.Vector3();
+const collectors: Entity[] = [];
+const picks = { common: 1, uncommon: 2, rare: 3, epic: 5 } as const;
 
 // --- PUBLIC API ---
 
@@ -137,19 +137,18 @@ export function spawnChest(
   scene: THREE.Scene,
   x: number,
   z: number,
-  rarity: 'common' | 'uncommon' | 'rare' | 'epic' = 'common',
+  rarity: CacheRarity = 'common',
 ) {
   const isEpic = rarity === 'epic';
-  const mesh = new THREE.Mesh(chestGeometry, chestMaterials[rarity]);
+  const mesh = chestArt(rarity);
   if (isEpic) mesh.scale.setScalar(1.25);
-  mesh.position.set(x, 0.4, z);
-  mesh.castShadow = true;
+  mesh.position.set(x, 0.5, z);
   scene.add(mesh);
 
   // Jackpot glow ring under epic chests — reads as "something big" at a glance
   if (isEpic) {
     const ring = new THREE.Mesh(
-      new THREE.RingGeometry(0.6, 0.7, 32),
+      jackpotRing,
       new THREE.MeshBasicMaterial({
         color: 0xffcc00,
         transparent: true,
@@ -167,6 +166,7 @@ export function spawnChest(
       transform: ring,
       lifeTimer: 0,
       maxLife: 2.0,
+      ringGrow: 1.15,
     });
   }
 
@@ -189,16 +189,26 @@ export function ChestSystem(dt: number, scene: THREE.Scene) {
   // Co-op: ANY alive player can open a chest — each chest homes toward and is
   // collected by whichever alive player is nearest (was: only the first player
   // entity, so clients could never open chests).
-  const players: any[] = [];
+  if (!world.count('isChest')) return;
+  const players = collectors;
+  players.length = 0;
   for (const p of world.with('isPlayer', 'position')) {
-    if (!p.health || p.health.current > 0) players.push(p);
+    if (
+      !p.away &&
+      !p.pendingChest &&
+      !p.isDiving &&
+      !choosing(p) &&
+      (!p.isLocalPlayer || !uiState.breach) &&
+      (p.health?.current ?? 0) > 0
+    )
+      players.push(p);
   }
   if (players.length === 0) return;
 
   const chests = world.with('isChest', 'position', 'velocity', 'transform');
 
   for (const chest of chests) {
-    let nearest: any = players[0];
+    let nearest: Entity = players[0];
     let nearestSq = Infinity;
     for (const p of players) {
       const dSq = chest.position.distanceToSquared(p.position);
@@ -212,6 +222,8 @@ export function ChestSystem(dt: number, scene: THREE.Scene) {
     // A. COLLECTION
     if (distSq < CHEST_COLLECT_RADIUS * CHEST_COLLECT_RADIUS) {
       collectChest(chest, nearest, scene);
+      players.splice(players.indexOf(nearest), 1);
+      if (!players.length) break;
       continue;
     }
 
@@ -224,43 +236,56 @@ export function ChestSystem(dt: number, scene: THREE.Scene) {
       const force = CHEST_MAGNET_FORCE * (0.3 + 0.7 * pull);
       chest.velocity.x += _dir.x * force * dt;
       chest.velocity.z += _dir.z * force * dt;
-      chest.velocity.multiplyScalar(0.92);
+      chest.velocity.multiplyScalar(Math.pow(0.92, dt * 60));
     } else {
-      chest.velocity.multiplyScalar(0.95);
+      chest.velocity.multiplyScalar(Math.pow(0.95, dt * 60));
     }
 
     // C. MOVE
     chest.position.x += chest.velocity.x * dt;
     chest.position.z += chest.velocity.z * dt;
 
-    // D. IDLE ANIMATION: slow spin + hover bob so chests beckon from afar
-    if (chest.transform) {
-      chest.transform.rotation.y += 1.5 * dt;
-      chest.transform.position.y = 0.4 + Math.sin(gameTime * 3 + chest.position.x) * 0.08;
-    }
+    animateChest(chest, gameTime);
   }
+}
+
+export function animateChest(chest: Entity, time: number) {
+  if (!chest.transform) return;
+  chest.transform.rotation.y = Math.sin(time * 0.9 + chest.position.x) * 0.36;
+  chest.transform.position.y = 0.5 + Math.sin(time * 3 + chest.position.x) * 0.08;
 }
 
 /**
  * Collect chest and resolve rewards.
- * - Opener is the local player → full local ceremony (evolution scan + rewards).
- * - Opener is a remote player (host only) → the opener's own machine rolls the
- *   rewards: send them a targeted 'chest-opened' event. Their build lives on
- *   their client and syncs back via client-update.
+ * Each player rolls their own rewards. A remote opener receives a targeted
+ * event and acknowledges the chest with the next loadout update.
  */
-function collectChest(chest: any, player: any, scene: THREE.Scene) {
-  const rarity: 'common' | 'uncommon' | 'rare' | 'epic' = chest.chestRarity || 'common';
+function collectChest(chest: Entity, player: Entity, scene: THREE.Scene) {
+  const rarity = chest.chestRarity ?? 'common';
 
+  const weapons = player.weaponSlots ?? [],
+    passives = player.passiveSlots ?? [];
+  const maxed =
+    weapons.length >= 6 &&
+    weapons.every((w) => !canLevelUp(w.weaponId, w.level)) &&
+    passives.filter((s) => s.passiveId !== 'scavenger_chip').length >= 6 &&
+    passives.every((s) => !canLevelUpPassive(s.passiveId, s.level));
+  const credits =
+    maxed && !scanForEvolutions(weapons, passives, gameTime).length
+      ? awardCredits(player, picks[rarity] * 10)
+      : undefined;
+  if (!credits) player.bonusUpgrades = (player.bonusUpgrades ?? 0) + picks[rarity];
   if (!player.isLocalPlayer) {
-    // Remote opener (we are the host): hand the ceremony to their client.
+    // Keep the receipt until the opener acknowledges it, including on reconnect.
     if (player.connectionId) {
-      sendDirectEvent(player.connectionId, 'chest-opened', { rarity });
+      player.pendingChest = { rarity, credits, n: (player.lastChest ?? 0) + 1 };
+      sendDirectEvent(player.connectionId, 'chest-opened', player.pendingChest);
       broadcastGameEvent('chest-toast', {
         connectionId: player.connectionId,
         name: player.playerName || 'PLAYER',
         rarity,
       });
-      showToast(`📦 ${player.playerName || 'PLAYER'} opened a ${rarity} chest`);
+      showToast(`${player.playerName || 'PLAYER'} opened a ${rarity} chest`);
     }
     despawnChest(chest, scene);
     return;
@@ -268,7 +293,8 @@ function collectChest(chest: any, player: any, scene: THREE.Scene) {
 
   playChestOpen();
   haptics.reward();
-  openChestLocally(rarity, scene, chest.position);
+  player.lastChest = (player.lastChest ?? 0) + 1;
+  openChestLocally(rarity, scene, credits);
   if (uiState.isMultiplayer && uiState.isHost) {
     broadcastGameEvent('chest-toast', {
       connectionId: player.connectionId,
@@ -279,15 +305,56 @@ function collectChest(chest: any, player: any, scene: THREE.Scene) {
   despawnChest(chest, scene);
 }
 
-/**
- * Resolve a chest's rewards for the LOCAL player. Used by the normal solo/host
- * path and by clients receiving a targeted 'chest-opened' event from the host.
- */
-export function openChestLocally(
-  rarity: 'common' | 'uncommon' | 'rare' | 'epic',
-  scene?: THREE.Scene,
-  position?: THREE.Vector3,
-) {
+/** The same id can arrive by reliable event and by snapshot. Retain it
+ * through reconnects until the next loadout acknowledges the reward. */
+export function receiveChest(data: NonNullable<Entity['pendingChest']>) {
+  const me = world.with('isLocalPlayer').first;
+  if (
+    !me ||
+    !data ||
+    !Object.hasOwn(picks, data.rarity) ||
+    !Number.isSafeInteger(data.n) ||
+    data.n <= (me.lastChest ?? 0)
+  )
+    return;
+  me.pendingChest = { n: data.n, rarity: data.rarity, credits: data.credits };
+}
+export function flushChest(scene: THREE.Scene) {
+  if (!uiState.isMultiplayer || !controlsEnabled() || uiState.dive || uiState.health.current <= 0)
+    return;
+  const me = world.with('isLocalPlayer').first;
+  if (!me?.pendingChest) return;
+  const { rarity, n, credits } = me.pendingChest;
+  me.pendingChest = undefined;
+  if (n <= (me.lastChest ?? 0)) return;
+  me.lastChest = n;
+  playChestOpen();
+  haptics.reward();
+  openChestLocally(rarity, scene, credits);
+}
+
+// The reward has already been applied. Co-op pilots should never lose control
+// or spend menu shield to dismiss a receipt. Bound only the display history,
+// leaving room for the Overseer's two five-roll chests and another drop.
+function showRewards(rarity: CacheRarity, rewards: CacheReward[]) {
+  if (!rewards.length) return;
+  if (uiState.isMultiplayer) {
+    const notices = rewards.map((reward, i) => ({
+      ...reward,
+      rarity,
+      index: i + 1,
+      count: rewards.length,
+    }));
+    uiState.cacheFeed = [...uiState.cacheFeed, ...notices].slice(-15);
+    return;
+  }
+  uiState.chestRewards = rewards;
+  uiState.chestRarity = rarity;
+  uiState.showChestCeremony = true;
+}
+
+/** Resolve a chest's rewards on the opener's machine. */
+export function openChestLocally(rarity: CacheRarity, scene?: THREE.Scene, credits?: number) {
   const player = world.with(
     'isLocalPlayer',
     'position',
@@ -298,6 +365,10 @@ export function openChestLocally(
   if (!player) return;
 
   recordChestOpened();
+  if (credits && Number.isSafeInteger(credits) && credits > 0) {
+    showRewards(rarity, [{ name: 'CREDITS', detail: '+' + credits, icon: 'coin' }]);
+    return;
+  }
 
   // 1. EVOLUTION SCAN (only if time >= threshold). Clients use the synced
   // uiState.gameTime (their local ChestSystem clock never ticks).
@@ -313,38 +384,22 @@ export function openChestLocally(
     if (selected) {
       performEvolution(player, selected.weaponSlotIndex, selected.evolution.evolvedWeaponId, scene);
       recordEvolution();
+      uiState.weaponSlots = [...(player.weaponSlots ?? [])];
+      showRewards(rarity, [
+        { name: WEAPONS[selected.evolution.evolvedWeaponId].name, detail: 'EVOLVED', icon: '✦' },
+      ]);
       return;
     }
   }
 
-  // 2. CHEST CEREMONY: deterministic drops by rarity —
-  // common=1, uncommon=2, rare=3, epic=5 (jackpot).
-  let count = 1;
-  if (rarity === 'epic') count = 5;
-  else if (rarity === 'rare') count = 3;
-  else if (rarity === 'uncommon') count = 2;
-
-  const rewards = applyRandomChestRewards(count);
-  if (rewards.length > 0) {
-    uiState.chestRewards = rewards;
-    uiState.chestRarity = rarity;
-    uiState.showChestCeremony = true;
-  } else if (scene) {
-    // Build is fully maxed — pay out credits instead so chests never whiff.
-    const px = position?.x ?? player.position.x;
-    const pz = position?.z ?? player.position.z;
-    for (let i = 0; i < count * 2; i++) {
-      const a = (i / (count * 2)) * Math.PI * 2;
-      spawnCredit(scene, px + Math.cos(a), pz + Math.sin(a), 5);
-    }
-  }
+  showRewards(rarity, applyRandomChestRewards(picks[rarity]));
 }
 
 /**
  * Transform weapon into evolved form
  */
 function performEvolution(
-  player: any,
+  player: Entity,
   weaponSlotIndex: number,
   evolvedWeaponId: string,
   scene: THREE.Scene,
@@ -353,7 +408,6 @@ function performEvolution(
   if (!slots || weaponSlotIndex >= slots.length) return;
 
   const oldWeaponId = slots[weaponSlotIndex].weaponId;
-  const oldDef = WEAPONS[oldWeaponId];
   const evolvedDef = WEAPONS[evolvedWeaponId];
   if (!evolvedDef) return;
 
@@ -363,44 +417,7 @@ function performEvolution(
     level: 1,
   };
 
-  // Find and update the weapon entity
-  const evolvedStats = getWeaponStatsAtLevel(evolvedWeaponId, 1)!;
-
-  for (const entity of world.with('isWeapon', 'ownerId', 'weapon')) {
-    if (entity.ownerId === player.id && entity.weapon) {
-      // Find by matching old weapon ID or fallback to color
-      if (
-        entity.weaponId === oldWeaponId ||
-        (!entity.weaponId && oldDef && entity.weapon.bulletColor === oldDef.color)
-      ) {
-        entity.weaponId = evolvedWeaponId;
-        // Transform weapon stats
-        entity.weapon.fireRate = evolvedStats.cooldown;
-        entity.weapon.damage = evolvedStats.damage;
-        entity.weapon.bulletSpeed = evolvedDef.baseSpeed;
-        entity.weapon.bulletColor = evolvedDef.color;
-        entity.weapon.bulletLifetime = evolvedDef.baseLifetime;
-        entity.weapon.bulletWidth = evolvedDef.bulletWidth;
-        entity.weapon.bulletLength = evolvedDef.bulletLength;
-        entity.weapon.visualStyle = evolvedDef.visualStyle;
-        entity.weapon.bulletCount = evolvedStats.projectiles;
-        entity.weapon.bulletSpread = evolvedDef.baseSpread;
-        entity.weapon.knockback = evolvedDef.baseKnockback;
-        entity.weapon.bulletPierce = evolvedStats.pierce;
-        entity.weapon.bulletExplodeRadius = evolvedDef.explodeRadius;
-
-        // Clear old orbitals if evolving an orbital weapon
-        if (oldDef && oldDef.category === 'orbit') {
-          for (const orbital of world.with('isOrbital', 'orbitalData')) {
-            if (orbital.orbitalData?.ownerId === player.id && orbital.weaponId === oldWeaponId) {
-              orbital.lifeTimer = -1;
-            }
-          }
-        }
-        break;
-      }
-    }
-  }
+  syncWeapons(player);
 
   dlog(`[Evolution] ${oldWeaponId} → ${evolvedWeaponId}`);
 
@@ -412,7 +429,7 @@ function performEvolution(
  * Spawn evolution visual effect
  */
 function spawnEvolutionVFX(pos: THREE.Vector3, scene: THREE.Scene) {
-  const geo = new THREE.RingGeometry(0.5, 2.0, 32);
+  const geo = evolutionRing;
   const mat = new THREE.MeshBasicMaterial({
     color: 0xffff00,
     transparent: true,
@@ -439,7 +456,7 @@ function spawnEvolutionVFX(pos: THREE.Vector3, scene: THREE.Scene) {
 /**
  * Remove chest from world
  */
-function despawnChest(chest: any, scene: THREE.Scene) {
+function despawnChest(chest: Entity, scene: THREE.Scene) {
   if (chest.transform) scene.remove(chest.transform);
   world.remove(chest);
 }

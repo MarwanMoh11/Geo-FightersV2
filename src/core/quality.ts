@@ -1,9 +1,15 @@
+import { MAX_MODE } from './debug';
 // --- GRAPHICS QUALITY MANAGER ---
 // Resolves the user's quality setting (auto/low/medium/high) into a concrete
 // profile of renderer knobs, and drives adaptive dynamic-resolution scaling
 // so the game holds a smooth frame rate on any device.
 
-import { getSettings, onSettingsChange } from './SettingsManager';
+import {
+  areFlashesReduced,
+  getQualityLevel,
+  onSettingsChange,
+  isMotionReduced,
+} from './SettingsManager';
 
 export type QualityTier = 'low' | 'medium' | 'high';
 
@@ -20,8 +26,6 @@ export interface QualityProfile {
   particleScale: number;
   /** Decorative point lights in the level (expensive on old GPUs) */
   neonLights: boolean;
-  /** Seconds between minimap canvas redraws */
-  minimapInterval: number;
   /** Adaptive resolution scaling to hold frame rate */
   dynamicResolution: boolean;
   /**
@@ -57,10 +61,8 @@ const PROFILES: Record<QualityTier, QualityProfile> = {
     shadowMapSize: 0,
     particleScale: 0.35,
     neonLights: false,
-    minimapInterval: 0.25,
     dynamicResolution: true, // can still drop further on truly ancient hardware
-    // The only tier without bloom. LOW means 2GB RAM or a dual-core — a device
-    // already leaning on the adaptive scaler to hold frame rate.
+    // Software rendering and memory-constrained devices start without bloom.
     bloom: false,
     bloomScale: 0,
     bloomStrength: 0,
@@ -76,10 +78,8 @@ const PROFILES: Record<QualityTier, QualityProfile> = {
     shadowMapSize: 512,
     particleScale: 0.7,
     neonLights: true,
-    minimapInterval: 0.12,
     dynamicResolution: false,
-    // Where every phone lands (detectTier sends all mobile here), so this is
-    // the config most players actually see. Half-res pass, and a slightly
+    // The starting tier for most phones. Half-res pass, and a slightly
     // higher threshold so only the true neon sources feed the mip chain
     // instead of every mid-bright surface.
     bloom: true,
@@ -97,7 +97,6 @@ const PROFILES: Record<QualityTier, QualityProfile> = {
     shadowMapSize: 512,
     particleScale: 1.0,
     neonLights: true,
-    minimapInterval: 0.08,
     dynamicResolution: false,
     bloom: true,
     bloomScale: 1.0,
@@ -107,36 +106,52 @@ const PROFILES: Record<QualityTier, QualityProfile> = {
   },
 };
 
-/**
- * Device heuristic for AUTO mode: pick a starting tier from memory/cores;
- * the dynamic-resolution scaler refines from there at runtime.
- */
+let softwareRenderer = false;
+
+/** A fast CPU can still be drawing every pixel in software. Query the
+ * existing context once, keeping only the decision. The optional extension
+ * can be unavailable or blocked. Manual graphics choices always win. */
+export function detectGraphicsDevice(gl: WebGLRenderingContext | WebGL2RenderingContext) {
+  softwareRenderer = false;
+  try {
+    const details = gl.getExtension('WEBGL_debug_renderer_info');
+    const name = gl.getParameter(details?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER);
+    softwareRenderer =
+      typeof name === 'string' &&
+      /swiftshader|llvmpipe|softpipe|lavapipe|software raster|microsoft basic render driver/i.test(
+        name,
+      );
+  } catch {
+    // Retain the memory and core heuristic on privacy-restricted browsers.
+  }
+}
+
 function detectTier(): QualityTier {
   const nav = navigator as Navigator & { deviceMemory?: number };
   const mem = nav.deviceMemory ?? 8; // Chrome-only; assume plenty when unknown
   const cores = navigator.hardwareConcurrency ?? 8;
 
-  if (mem <= 2 || cores <= 2) return 'low';
+  if (softwareRenderer || mem <= 2 || cores <= 2) return 'low';
   if (isMobile || mem <= 4 || cores <= 4) return 'medium';
   return 'high';
 }
 
 export function resolveTier(): QualityTier {
-  const setting = getSettings().qualityLevel;
+  const setting = getQualityLevel();
   return setting === 'auto' ? detectTier() : setting;
 }
 
 export function isAutoQuality(): boolean {
-  return getSettings().qualityLevel === 'auto';
+  return getQualityLevel() === 'auto';
 }
 
+const automatic = new Map<QualityProfile, QualityProfile>();
 export function getQualityProfile(): QualityProfile {
   // `?max` — stress-test everything at the highest possible settings, ignoring
   // the user's quality tier. Overrides pixel ratio, shadow resolution, particle
   // count, adaptive scaling, and render distance/thresholds (RenderSystem reads
-  // window.__MAX_MODE to disable culling and force all detail layers).
-  if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('max')) {
-    (window as any).__MAX_MODE = true;
+  // MAX_MODE to disable culling and force all detail layers).
+  if (MAX_MODE) {
     return {
       tier: 'high',
       pixelRatioCap: 2.0,
@@ -146,7 +161,6 @@ export function getQualityProfile(): QualityProfile {
       shadowMapSize: 2048,
       particleScale: 2.0,
       neonLights: true,
-      minimapInterval: 0.04,
       dynamicResolution: false,
       bloom: true,
       bloomScale: 1.0,
@@ -159,14 +173,26 @@ export function getQualityProfile(): QualityProfile {
   const profile = PROFILES[resolveTier()];
   // AUTO always gets the adaptive scaler as a safety net
   if (isAutoQuality() && !profile.dynamicResolution) {
-    return { ...profile, dynamicResolution: true };
+    let value = automatic.get(profile);
+    if (!value) {
+      value = { ...profile, dynamicResolution: true };
+      automatic.set(profile, value);
+    }
+    return value;
   }
   return profile;
 }
 
 /** Scale a cosmetic particle count by the current quality tier (min 1). */
 export function scaleParticleCount(base: number): number {
-  return Math.max(1, Math.round(base * getQualityProfile().particleScale));
+  return Math.max(
+    1,
+    Math.round(
+      base *
+        getQualityProfile().particleScale *
+        (isMotionReduced() || areFlashesReduced() ? 0.35 : 1),
+    ),
+  );
 }
 
 // --- DYNAMIC RESOLUTION SCALING ---
@@ -184,7 +210,7 @@ const MAX_SCALE = 1.0;
 const STEP_DOWN = 0.1;
 const STEP_UP = 0.05;
 const SLOW_FRAME_MS = 22; // sustained worse than ~45fps → drop resolution
-const FAST_FRAME_MS = 14; // sustained better than ~70fps → try raising it
+const FAST_FRAME_MS = 17.8; // sustained better than ~56fps → try raising it
 const ADJUST_COOLDOWN_S = 1.0;
 
 let registeredRenderer: ResizableRenderer | null = null;
@@ -192,6 +218,7 @@ let frameTimeEma = 16.7;
 let slowAccum = 0;
 let fastAccum = 0;
 let cooldown = 0;
+let longFrames = 0;
 let resolutionScale = 1.0;
 
 /**
@@ -206,7 +233,7 @@ let resolutionScale = 1.0;
 let bloomSuppressed = false;
 
 export function isBloomSuppressed(): boolean {
-  return bloomSuppressed;
+  return bloomSuppressed || areFlashesReduced();
 }
 
 function currentBasePixelRatio(): number {
@@ -218,21 +245,27 @@ export function applyPixelRatio(): void {
   registeredRenderer?.setPixelRatio(currentBasePixelRatio() * resolutionScale);
 }
 
-/** Hook the renderer up for pixel-ratio management + adaptive scaling. */
-export function initDynamicResolution(renderer: ResizableRenderer): void {
-  registeredRenderer = renderer;
-  resolutionScale = 1.0;
+function resetAdaptation() {
+  longFrames = slowAccum = fastAccum = cooldown = 0;
+  // Software rasterizers pay for each pixel on the CPU. Start near the
+  // measured budget and let the scaler recover detail when there is room.
+  resolutionScale = !MAX_MODE && softwareRenderer && isAutoQuality() ? 0.75 : 1;
   bloomSuppressed = false;
   frameTimeEma = 16.7;
   applyPixelRatio();
+}
+
+/** Hook the renderer up for pixel-ratio management + adaptive scaling. */
+export function initDynamicResolution(renderer: ResizableRenderer): void {
+  registeredRenderer = renderer;
+  resetAdaptation();
 
   // Re-apply base ratio (and reset adaptation) when the user changes quality
-  onSettingsChange(() => {
-    resolutionScale = 1.0;
-    bloomSuppressed = false;
-    slowAccum = 0;
-    fastAccum = 0;
-    applyPixelRatio();
+  let selected = getQualityLevel();
+  onSettingsChange((settings) => {
+    if (selected === settings.qualityLevel) return;
+    selected = settings.qualityLevel;
+    resetAdaptation();
   });
 }
 
@@ -240,9 +273,15 @@ export function initDynamicResolution(renderer: ResizableRenderer): void {
 export function updateDynamicResolution(dt: number): void {
   if (!registeredRenderer || !getQualityProfile().dynamicResolution) return;
 
-  // Ignore hitch frames (tab switch, GC pause, modal open) — only sustained
-  // slowness should lower the resolution
-  if (dt > 0.25) return;
+  // A tab switch or GC pause is not evidence of an overloaded GPU. But if
+  // every frame takes over 250 ms, ignoring all of them prevents recovery.
+  if (!Number.isFinite(dt) || dt <= 0) return;
+  if (dt > 0.25) {
+    if (++longFrames < 3) return;
+    dt = 0.25;
+  } else {
+    longFrames = 0;
+  }
 
   // EMA over ~0.5s of frames
   const frameMs = dt * 1000;

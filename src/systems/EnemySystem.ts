@@ -1,294 +1,293 @@
-import * as THREE from 'three';
-import { world } from '../core/world';
-import { EnemyType } from '../core/factories';
+import type * as THREE from 'three';
+import { world, type Entity } from '../core/world';
 import { uiState } from '../core/UIState.svelte.ts';
+import { handleEnemyDeath } from './CollisionSystem';
+import { creditDamage, ownerOf } from './CombatPlayers';
+import { HordeGrid } from './hordeGrid';
+import { pursuitMap } from './pursuit';
 
-const STEER_STRENGTH = 12.0;
-const STUN_FRICTION = 0.9;
-const CONFUSED_ATTACK_RANGE_SQ = 2.0 * 2.0;
+const CONFUSED_ATTACK_RANGE_SQ = 2 * 2;
+const TELEPORT_THRESHOLD_SQ = 15 * 15;
+const PREDICTION_RANGE_SQ = 50 * 50;
+const players: Entity[] = [];
+const confused: Entity[] = [];
+const regular: Entity[] = [];
+const defeated: Entity[] = [];
+const defeatedBy: (string | undefined)[] = [];
+// Resolve confusion first, while all possible targets are still at their
+// indexed positions. Then move the surviving regular enemies.
+const groups = [confused, regular];
+const targets = new HordeGrid<Entity>(2);
+const spacing = new HordeGrid<Entity>(0.5);
+const defragBounds: number[] = [];
 
-// --- JOINER PREDICTION ---
-const PRED_RECONCILE_RATE = 10;
-const PRED_TELEPORT_THRESHOLD_SQ = 15 * 15;
-const PRED_RANGE_SQ = 50 * 50;
-
-// --- SEPARATION (spatial hash, position relaxation — stable, no vibration) ---
-const SEPARATION_RADIUS = 0.5;
-const SEPARATION_RADIUS_SQ = SEPARATION_RADIUS * SEPARATION_RADIUS;
-const GRID_CELL = 0.5;
-const GRID_OFFSET = 1024;
-const MAX_SEPARATION_CHECKS = 6;
-
-const _players: any[] = [];
-const _enemies: any[] = [];
-const _confTargets: any[] = [];
-
-const _grid = new Map<number, number[]>();
-const _cellPool: number[][] = [];
-let _cellPoolUsed = 0;
-
-function gridKey(cx: number, cz: number): number {
-  return (cx + GRID_OFFSET) * 4096 + (cz + GRID_OFFSET);
-}
-
-function gridCellFor(key: number): number[] {
-  let cell = _grid.get(key);
-  if (!cell) {
-    cell = _cellPool[_cellPoolUsed] ?? (_cellPool[_cellPoolUsed] = []);
-    _cellPoolUsed++;
-    cell.length = 0;
-    _grid.set(key, cell);
+// Cache each square once per frame, including replicated fields on guests.
+// An overlap grants a single pursuit bonus, never a boost to stored velocity.
+function defragSpeed(x: number, z: number) {
+  for (let i = 0; i < defragBounds.length; i += 4) {
+    if (
+      x >= defragBounds[i] &&
+      x <= defragBounds[i + 1] &&
+      z >= defragBounds[i + 2] &&
+      z <= defragBounds[i + 3]
+    )
+      return 1.3;
   }
-  return cell;
+  return 1;
 }
 
-const NEIGHBOR_DX = [0, 1, 1, 0, -1];
-const NEIGHBOR_DZ = [0, 0, 1, 1, 1];
+function living(enemy: Entity) {
+  return !!enemy.health && enemy.health.current > 0;
+}
 
-/**
- * Per-frame enemy AI tick: steer toward the nearest player, handle stun and
- * confusion, apply spatial-hash separation, and integrate position.
- *
- * @param {number} dt - delta time since last frame in seconds
- * @param {THREE.Scene} _scene - the Three.js scene (unused directly)
- */
-export function EnemySystem(dt: number, _scene: THREE.Scene) {
+function nearestPlayer(enemy: Entity) {
+  let best = Infinity;
+  let closest = players[0];
+  for (const player of players) {
+    const dx = player.position.x - enemy.position.x;
+    const dz = player.position.z - enemy.position.z;
+    const dist = dx * dx + dz * dz;
+    if (dist < best) {
+      closest = player;
+      best = dist;
+    }
+  }
+  return closest;
+}
+
+function reconcile(enemy: Entity, dt: number, gain: number, decay: number) {
+  if (enemy.telegraph && enemy.telegraph > 0) {
+    enemy.telegraph = Math.max(0, enemy.telegraph - dt);
+  }
+  if (enemy.netX !== undefined && enemy.netZ !== undefined) {
+    const dx = enemy.netX - enemy.position.x;
+    const dz = enemy.netZ - enemy.position.z;
+    const t = dx * dx + dz * dz > TELEPORT_THRESHOLD_SQ ? 1 : gain;
+    enemy.position.x += dx * t;
+    enemy.position.z += dz * t;
+  }
+
+  if (enemy.fxKickX || enemy.fxKickZ) {
+    const vx = enemy.fxKickX ?? 0;
+    const vz = enemy.fxKickZ ?? 0;
+    enemy.position.x += vx * ((1 - decay) / 6);
+    enemy.position.z += vz * ((1 - decay) / 6);
+    enemy.fxKickX = Math.abs(vx * decay) < 0.05 ? 0 : vx * decay;
+    enemy.fxKickZ = Math.abs(vz * decay) < 0.05 ? 0 : vz * decay;
+  }
+}
+
+/** Host-owned chase, confusion and separation, with nearby prediction on joiners. */
+export function EnemySystem(dt: number, scene: THREE.Scene) {
+  const predicting = uiState.isMultiplayer && !uiState.isHost;
   const relaySlow = uiState.relaySlowTimer > 0 ? 0.5 : 1;
+  const frames = dt * 60;
+  const gain = 1 - (1 - 10 / 60) ** frames;
+  const kickDecay = Math.exp(-6 * dt);
 
-  _players.length = 0;
-  for (const p of world.with('isPlayer', 'position')) {
-    if (!p.health || p.health.current > 0) {
-      _players.push(p);
+  let viewer: Entity | undefined;
+  players.length = 0;
+  for (const p of world.with('isPlayer')) {
+    if (p.away) continue;
+    if (p.isLocalPlayer) viewer = p;
+    if (!p.health || p.health.current > 0) players.push(p);
+  }
+  regular.length = 0;
+  confused.length = 0;
+  defeated.length = 0;
+  defeatedBy.length = 0;
+  spacing.clear();
+  targets.clear();
+  if (players.length === 0 && !predicting) return;
+
+  defragBounds.length = 0;
+  if (world.count('isAnomaly')) {
+    for (const zone of world.with('isAnomaly')) {
+      if (zone.anomalyType !== 'defrag') continue;
+      const { x, z } = zone.position;
+      const half = (zone.size ?? 6) / 2;
+      defragBounds.push(x - half, x + half, z - half, z + half);
     }
   }
-  if (_players.length === 0) return;
 
-  _enemies.length = 0;
-  let anyConfused = false;
-  for (const e of world.with('isEnemy', 'position', 'velocity', 'health')) {
-    _enemies.push(e);
-    if (e.confusedTimer !== undefined && e.confusedTimer > 0) anyConfused = true;
-  }
-  const enemyCount = _enemies.length;
+  for (const enemy of world.with('isEnemy')) {
+    if (enemy.isICE || !living(enemy)) continue;
+    if (!predicting && enemy.contactCooldown && enemy.contactCooldown > 0) {
+      enemy.contactCooldown = Math.max(0, enemy.contactCooldown - dt);
+    }
+    if (enemy.isBoss) {
+      regular.push(enemy);
+      continue;
+    }
+    if (predicting) {
+      reconcile(enemy, dt, gain, kickDecay);
+      if (!players.length) continue;
+      // The viewing pilot may be a spectator or appear after a teammate in
+      // the ECS. Always reconcile far mirrors, but skip their local steering.
+      if (viewer) {
+        const dx = enemy.position.x - viewer.position.x;
+        const dz = enemy.position.z - viewer.position.z;
+        if (dx * dx + dz * dz > PREDICTION_RANGE_SQ) continue;
+      }
+    }
 
-  // Shared non-confused target list for confused attackers (avoids O(n²) scans)
-  _confTargets.length = 0;
-  if (anyConfused) {
-    for (let i = 0; i < enemyCount; i++) {
-      const e = _enemies[i];
-      if (e.confusedTimer !== undefined && e.confusedTimer > 0) continue;
-      if (!e.health || e.health.current <= 0) continue;
-      _confTargets.push(e);
+    if (enemy.chill) enemy.chill = Math.max(0, enemy.chill - dt * 0.65);
+    if (enemy.iceMark && !enemy.chill) enemy.iceMark = undefined;
+    if (enemy.isVault) {
+      enemy.velocity.set(0, 0, 0);
+      enemy.confusedTimer = 0;
+    }
+    if (!enemy.isVault && (enemy.confusedTimer ?? 0) > 0) confused.push(enemy);
+    else {
+      if (enemy.jamMark) enemy.jamMark = undefined;
+      if (enemy.confusedBy) enemy.confusedBy = undefined;
+      regular.push(enemy);
     }
   }
 
-  // Rebuild the spatial hash (boss excluded from separation)
-  _grid.clear();
-  _cellPoolUsed = 0;
-  for (let i = 0; i < enemyCount; i++) {
-    const e = _enemies[i];
-    if (e.isBoss) continue;
-    const cx = Math.floor(e.position.x / GRID_CELL);
-    const cz = Math.floor(e.position.z / GRID_CELL);
-    gridCellFor(gridKey(cx, cz)).push(i);
+  if (confused.length) {
+    for (const target of regular) {
+      if (!target.phased) targets.add(target);
+    }
   }
 
-  for (let i = 0; i < enemyCount; i++) {
-    const enemy = _enemies[i];
-    if (enemy.isBoss) continue;
+  // Preserve the 60 Hz tuning. Sum the decaying part of velocity over the
+  // interval too, so a long frame covers the same distance as shorter steps.
+  const turn = 1 - 0.8 ** frames;
+  const turnTravel = (turn * 0.8) / (60 * (1 - 0.8));
+  const friction = 0.9 ** frames;
+  const coastTravel = ((1 - friction) * 0.9) / (60 * (1 - 0.9));
+  const blinkChance = 1 - (1 - 0.004) ** frames;
+  const routes = pursuitMap();
 
-    // --- JOINER PREDICTION: gentle reconcile toward host netX/netZ, telegraph countdown, fxKick ---
-    if (uiState.isMultiplayer && !uiState.isHost) {
-      if (enemy.telegraph !== undefined && enemy.telegraph > 0) {
-        enemy.telegraph = Math.max(0, enemy.telegraph - dt);
+  for (const group of groups) {
+    const hijacked = group === confused;
+    for (const enemy of group) {
+      if (enemy.isBoss || enemy.isVault || !living(enemy)) continue;
+      const { position, velocity } = enemy;
+      const activeTime = hijacked ? Math.min(dt, enemy.confusedTimer ?? 0) : 0;
+      const controller = enemy.confusedBy;
+      if (hijacked) {
+        enemy.confusedTimer = (enemy.confusedTimer ?? 0) - activeTime;
+        if (!enemy.confusedTimer) {
+          enemy.jamMark = undefined;
+          enemy.confusedBy = undefined;
+        }
+      }
+      const stunned = (enemy.stunTimer ?? 0) > 0;
+      if (stunned) enemy.stunTimer = Math.max(0, (enemy.stunTimer ?? 0) - dt);
+      const artillery = enemy.enemyType === 'hydra' || enemy.enemyType === 'overseer';
+      // A marked lane is a promise. Hold both position and yaw until the
+      // salvo fires, including on a guest predicting between updates.
+      if (artillery && enemy.winding) {
+        velocity.set(0, 0, 0);
+        continue;
+      }
+      if (enemy.phased) {
+        velocity.x *= 1 - turn;
+        velocity.z *= 1 - turn;
+        continue;
       }
 
-      if (enemy.netX !== undefined && enemy.netZ !== undefined) {
-        const rx = enemy.netX - enemy.position.x;
-        const rz = enemy.netZ - enemy.position.z;
-        const desyncSq = rx * rx + rz * rz;
-        if (desyncSq > PRED_TELEPORT_THRESHOLD_SQ) {
-          enemy.position.x = enemy.netX;
-          enemy.position.z = enemy.netZ;
+      const spitter = enemy.abilityKind === 'ranged' && enemy.enemyType === 'spitter';
+      if ((enemy.dashState === 'dash' || spitter) && !stunned) {
+        // Committed dashes and lunges keep their telegraphed line. A spitter
+        // repositioning between attacks can walk around cover to reacquire.
+        if (spitter && !enemy.lobbing && !hijacked) {
+          const goal = nearestPlayer(enemy).position;
+          const waypoint = routes.toward(position, goal);
+          if (waypoint !== goal) {
+            const dx = waypoint.x - position.x,
+              dz = waypoint.z - position.z;
+            const rate =
+              ((enemy.moveSpeed ?? 2) * relaySlow) / Math.sqrt(dx * dx + dz * dz + 0.001);
+            velocity.x = dx * rate;
+            velocity.z = dz * rate;
+          }
+        }
+        position.x += velocity.x * dt;
+        position.z += velocity.z * dt;
+      } else {
+        const target = stunned
+          ? undefined
+          : hijacked
+            ? targets.nearest(position, living)
+            : nearestPlayer(enemy);
+        if (!target) {
+          position.x += velocity.x * coastTravel;
+          position.z += velocity.z * coastTravel;
+          velocity.x *= friction;
+          velocity.z *= friction;
         } else {
-          const t = Math.min(1, dt * PRED_RECONCILE_RATE);
-          enemy.position.x += rx * t;
-          enemy.position.z += rz * t;
-        }
-      }
-
-      if (enemy.fxKickX || enemy.fxKickZ) {
-        enemy.position.x += (enemy.fxKickX ?? 0) * dt;
-        enemy.position.z += (enemy.fxKickZ ?? 0) * dt;
-        const decay = Math.exp(-6 * dt);
-        enemy.fxKickX = (enemy.fxKickX ?? 0) * decay;
-        enemy.fxKickZ = (enemy.fxKickZ ?? 0) * decay;
-        if (Math.abs(enemy.fxKickX) < 0.05 && Math.abs(enemy.fxKickZ) < 0.05) {
-          enemy.fxKickX = 0;
-          enemy.fxKickZ = 0;
-        }
-      }
-    }
-
-    if (enemy.confusedTimer && enemy.confusedTimer > 0) {
-      enemy.confusedTimer -= dt;
-    }
-    if (enemy.contactCooldown && enemy.contactCooldown > 0) {
-      enemy.contactCooldown -= dt;
-    }
-
-    // On the joiner, skip the expensive steering/separation/velocity-integration
-    // for enemies >50u from any player — prediction reconciliation (netX/netZ
-    // drift) keeps their position in the ballpark at a fraction of the cost.
-    if (uiState.isMultiplayer && !uiState.isHost) {
-      const dx = enemy.position.x - _players[0].position.x;
-      const dz = enemy.position.z - _players[0].position.z;
-      if (dx * dx + dz * dz > PRED_RANGE_SQ) continue;
-    }
-
-    // STUN CHECK
-    if (enemy.stunTimer && enemy.stunTimer > 0) {
-      enemy.stunTimer -= dt;
-      enemy.velocity.x *= STUN_FRICTION;
-      enemy.velocity.z *= STUN_FRICTION;
-    } else {
-      const skipSteer =
-        enemy.dashState === 'dash' ||
-        (enemy.abilityKind === 'ranged' && enemy.enemyType === EnemyType.SPITTER);
-
-      if (!skipSteer) {
-        let closestPlayer = _players[0];
-        let minPDistSq = Infinity;
-        for (const p of _players) {
-          const dx = p.position.x - enemy.position.x;
-          const dz = p.position.z - enemy.position.z;
+          const waypoint = routes.toward(position, target.position);
+          const dx = waypoint.x - position.x;
+          const dz = waypoint.z - position.z;
           const distSq = dx * dx + dz * dz;
-          if (distSq < minPDistSq) {
-            minPDistSq = distSq;
-            closestPlayer = p;
-          }
-        }
-
-        let targetX = closestPlayer.position.x;
-        let targetZ = closestPlayer.position.z;
-
-        // CONFUSED: Target nearest non-confused enemy instead of player
-        if (enemy.confusedTimer && enemy.confusedTimer > 0) {
-          let nearestDistSq = Infinity;
-          let nearestEnemy = null;
-
-          for (let j = 0; j < _confTargets.length; j++) {
-            const other = _confTargets[j];
-            const dx = other.position.x - enemy.position.x;
-            const dz = other.position.z - enemy.position.z;
-            const distSq = dx * dx + dz * dz;
-
-            if (distSq < nearestDistSq) {
-              nearestDistSq = distSq;
-              nearestEnemy = other;
+          if (
+            hijacked &&
+            !predicting &&
+            waypoint === target.position &&
+            distSq < CONFUSED_ATTACK_RANGE_SQ &&
+            target.health
+          ) {
+            const damage = Math.min(target.health.current, 5 * activeTime);
+            creditDamage(ownerOf(controller), damage);
+            target.health.current -= damage;
+            target.hitFlashTimer = 0.1;
+            // The finale owns boss death and win conditions.
+            if (target.health.current <= 0 && !target.isBoss) {
+              defeated.push(target);
+              defeatedBy.push(controller);
             }
           }
 
-          if (nearestEnemy) {
-            targetX = nearestEnemy.position.x;
-            targetZ = nearestEnemy.position.z;
+          const invLen = 1 / Math.sqrt(distSq + 0.001);
+          // Heavy gunners close the gap from the spawn perimeter before
+          // slowing to their usual pace inside firing range.
+          const approach =
+            artillery && position.distanceToSquared(target.position) > 16 * 16
+              ? Math.max(2.7, enemy.moveSpeed ?? 0)
+              : (enemy.moveSpeed ?? 2);
+          const speed =
+            approach *
+            relaySlow *
+            defragSpeed(position.x, position.z) *
+            (enemy.chill ? 1 - 0.68 * enemy.chill : 1) *
+            invLen;
+          const vx = dx * speed;
+          const vz = dz * speed;
+          position.x += vx * dt + (velocity.x - vx) * turnTravel;
+          position.z += vz * dt + (velocity.z - vz) * turnTravel;
+          velocity.x += (vx - velocity.x) * turn;
+          velocity.z += (vz - velocity.z) * turn;
 
-            if (nearestDistSq < CONFUSED_ATTACK_RANGE_SQ) {
-              nearestEnemy.health.current -= 5 * dt;
-              nearestEnemy.hitFlashTimer = 0.1;
-            }
-          } else {
-            enemy.velocity.x *= 0.9;
-            enemy.velocity.z *= 0.9;
-            continue;
-          }
-        }
-
-        // 1. MOVE TOWARD TARGET (No pathfinding, no AI)
-        const dx = targetX - enemy.position.x;
-        const dz = targetZ - enemy.position.z;
-        const invLen = 1.0 / Math.sqrt(dx * dx + dz * dz + 0.001);
-
-        const speed = (enemy.moveSpeed || 2.0) * relaySlow;
-        const targetVx = dx * invLen * speed;
-        const targetVz = dz * invLen * speed;
-
-        // 2. STEERING (Soft turn toward target velocity)
-        const steerFactor = STEER_STRENGTH * dt;
-        enemy.velocity.x += (targetVx - enemy.velocity.x) * steerFactor;
-        enemy.velocity.z += (targetVz - enemy.velocity.z) * steerFactor;
-
-        // GLITCH blink
-        if (
-          enemy.enemyType === EnemyType.GLITCH &&
-          Math.random() < 0.004 &&
-          !(enemy.confusedTimer && enemy.confusedTimer > 0)
-        ) {
-          const blinkDx = closestPlayer.position.x - enemy.position.x;
-          const blinkDz = closestPlayer.position.z - enemy.position.z;
-          const bInv = 1 / Math.sqrt(blinkDx * blinkDx + blinkDz * blinkDz + 0.001);
-          enemy.position.x += blinkDx * bInv * 1.8;
-          enemy.position.z += blinkDz * bInv * 1.8;
-          enemy.hitFlashTimer = 0.1;
-        }
-      }
-    }
-
-    // 3. SEPARATION — spatial hash, position relaxation (bounces off each other)
-    // Velocity impulses here fight the chase steering and oscillate violently;
-    // relaxing a capped fraction of overlap cannot overshoot, so the horde packs
-    // into a tight VS-style blob without phasing through.
-    if (!enemy.phased) {
-      let checksRemaining = MAX_SEPARATION_CHECKS;
-      const cellX = Math.floor(enemy.position.x / GRID_CELL);
-      const cellZ = Math.floor(enemy.position.z / GRID_CELL);
-
-      for (let n = 0; n < 5 && checksRemaining > 0; n++) {
-        const cell = _grid.get(gridKey(cellX + NEIGHBOR_DX[n], cellZ + NEIGHBOR_DZ[n]));
-        if (!cell) continue;
-
-        for (let k = 0; k < cell.length && checksRemaining > 0; k++) {
-          const j = cell[k];
-          if (n === 0 && j <= i) continue; // own cell: visit each pair once
-          const other = _enemies[j];
-
-          const dx = enemy.position.x - other.position.x;
-          const dz = enemy.position.z - other.position.z;
-          const distSq = dx * dx + dz * dz;
-
-          if (distSq < SEPARATION_RADIUS_SQ && distSq > 0.0001) {
-            checksRemaining--;
-
-            const dist = Math.sqrt(distSq);
-            const overlap = SEPARATION_RADIUS - dist;
-            // Push a full 60% of the overlap — strong enough that enemies clearly
-            // bounce apart instead of sliding through each other, but still
-            // position-based (no velocity spike → no vibration).
-            const f = Math.min(0.6, 8 * dt);
-            const push = Math.min(overlap * f, 0.2);
-            const invDist = 1.0 / dist;
-            const px = dx * invDist * push;
-            const pz = dz * invDist * push;
-
-            enemy.position.x += px;
-            enemy.position.z += pz;
-            other.position.x -= px;
-            other.position.z -= pz;
+          if (
+            !predicting &&
+            !hijacked &&
+            enemy.enemyType === 'glitch' &&
+            Math.random() < blinkChance
+          ) {
+            position.x += dx * invLen * 1.8;
+            position.z += dz * invLen * 1.8;
+            enemy.hitFlashTimer = 0.1;
           }
         }
       }
 
-      // 4. MOVE
-      enemy.position.x += enemy.velocity.x * dt;
-      enemy.position.z += enemy.velocity.z * dt;
-    } else {
-      enemy.velocity.x *= 0.8;
-      enemy.velocity.z *= 0.8;
+      spacing.add(enemy);
+      // The host snapshot carries the real facing, including dash and shield
+      // directions that a joiner's approximate steering cannot reproduce.
+      if (
+        (!predicting || enemy.netX === undefined) &&
+        velocity.x * velocity.x + velocity.z * velocity.z > 0.01
+      ) {
+        enemy.rotationY = Math.atan2(velocity.x, velocity.z);
+      }
     }
-
-    // 5. SYNC VISUAL DIRECTION
-    if (enemy.velocity.lengthSq() > 0.01) {
-      enemy.rotationY = Math.atan2(enemy.velocity.x, enemy.velocity.z);
-    }
+  }
+  spacing.separate(dt);
+  // Death can spawn enemies and drops. Apply these side effects after all AI.
+  for (let i = 0; i < defeated.length; i++) {
+    handleEnemyDeath(defeated[i], scene, 'signal_hijacker', 0xff8800, defeatedBy[i]);
   }
 }

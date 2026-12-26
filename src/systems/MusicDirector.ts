@@ -21,6 +21,9 @@ function chooseCue(): { cue: CueName; intensity: number } {
   // A live breach mini-game owns the score — "inside the machine."
   if (uiState.breach) return { cue: 'breach', intensity: 0.85 };
 
+  if (uiState.showVictoryChoice || (s === 'GAME_OVER' && uiState.isVictory))
+    return { cue: 'victory', intensity: 1 };
+
   if (s === 'PLAYING' || s === 'PAUSED') {
     // The finale boss commands its own dark, driving theme.
     if (uiState.bossHealth?.active) return { cue: 'boss', intensity: 1 };
@@ -30,10 +33,6 @@ function chooseCue(): { cue: CueName; intensity: number } {
     const floor = 0.5 + Math.min(0.1, (uiState.corruption ?? 0) * 0.02);
     return { cue: 'explore', intensity: floor + (0.95 - floor) * ramp };
   }
-
-  // Win screen: triumphant fanfare. Defeat stops the music elsewhere, so a
-  // GAME_OVER without victory just leaves the last cue (already silenced).
-  if (s === 'GAME_OVER' && uiState.isVictory) return { cue: 'victory', intensity: 1 };
 
   // Menus, lobby, loading: the calm ambient bed.
   return { cue: 'menu', intensity: 0.2 };

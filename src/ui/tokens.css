@@ -421,6 +421,21 @@
    CHIPS / BADGES
    ================================================================== */
 
+/* A co-op seat keeps its number and color from the lobby through results.
+   Supply --seat-color from squadSeat on the row or badge. */
+.seat-number {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: var(--seat-size, 16px);
+  height: var(--seat-size, 16px);
+  border-radius: 4px;
+  color: #061526;
+  background: var(--seat-color);
+  font: 800 var(--seat-font, 11px)/1 var(--font-mono);
+  letter-spacing: 0;
+}
+
 .ui-chip {
   display: inline-flex;
   align-items: center;
@@ -575,6 +590,9 @@
    FOCUS — keyboard navigation must always be visible
    ================================================================== */
 
+/* Scripted focus after a pointer click can suppress the native focus
+   ring. Keep the current gamepad selection visible on every screen. */
+html[data-gamepad] :is(button, a, input, select, summary, [tabindex='0']):focus,
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
@@ -661,4 +679,13 @@ input:focus-visible,
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+html[data-reduce-motion] *,
+html[data-reduce-motion] *::before,
+html[data-reduce-motion] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
 }

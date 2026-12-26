@@ -1,3 +1,11 @@
+import { resetWeaponTargets } from '../systems/weaponMotion';
+import { resetCombatEffects } from '../systems/combatEffects';
+import { hideProjectiles } from './projectileVisuals';
+import { hideFieldArt } from '../systems/fieldArt';
+import { resetWeaponFields } from '../systems/weaponFields';
+import { detachTransform } from './detach';
+import { resetWayfinding } from '../systems/WayfindingSystem';
+import { resetUplink } from '../systems/UplinkSystem';
 /**
  * runReset — return to the main menu after a run WITHOUT reloading the page.
  *
@@ -13,9 +21,10 @@ import type * as THREE from 'three';
 import { world } from './world';
 import { uiState } from './UIState.svelte';
 import { setGameState } from './GameState';
-import { removeBody } from './RapierWorld';
 import { startMusic, resetMusicCue } from './audio';
-import { disconnectNetwork } from './network';
+import { disconnectNetwork } from './net/party';
+import { resetXPBuffer } from './XPManager';
+import { resetDailyRun } from './DailyManager';
 import { resetRunSubmission } from './leaderboard';
 import { resetGameTime } from '../systems/ChestSystem';
 import { resetTimelineSpawner } from '../systems/TimelineSpawner';
@@ -29,15 +38,20 @@ import { resetBreachSystem } from '../systems/BreachSystem';
 import { resetGameFlags } from '../systems/GameManager';
 import { resetUpgradeState } from '../systems/UpgradeSystem';
 import { clearDamageNumbers } from '../systems/DamageNumberSystem';
+import { resetOverloads } from '../systems/OverloadSystem';
+import { resetInput } from '../systems/InputSystem';
 import { resetCamera } from '../systems/CameraSystem';
 
-export function resetRun(): void {
+export function resetRun(keepParty = false): void {
+  resetInput();
+  resetOverloads();
+  resetBreachSystem();
   const local = world.with('isLocalPlayer').first;
   const scene = (local?.transform?.parent ?? null) as THREE.Scene | null;
 
   // Multiplayer first: leaving the room tears down P2P peers and removes the
   // remote players + their weapons before the generic sweep below.
-  if (uiState.isMultiplayer) {
+  if (!keepParty && uiState.isMultiplayer) {
     disconnectNetwork();
   }
 
@@ -50,12 +64,7 @@ export function resetRun(): void {
   // (every entity in this game carries a position vector, so this is total)
   for (const entity of [...world.with('position')]) {
     if (entity.isPlayer && entity.isLocalPlayer) continue;
-    if (entity.transform && scene) scene.remove(entity.transform);
-    if (entity.rigidBody) {
-      removeBody(entity.rigidBody);
-      entity.rigidBody = undefined;
-      entity.collider = undefined;
-    }
+    detachTransform(entity);
     world.remove(entity);
   }
 
@@ -67,13 +76,34 @@ export function resetRun(): void {
   resetDestructibles();
   resetPickups();
   resetMapEvents();
-  resetBreachSystem();
+  resetUplink();
+  resetWeaponFields();
+  resetWeaponTargets();
+  resetCombatEffects();
+  hideFieldArt();
+  hideProjectiles();
+  resetXPBuffer();
+  resetDailyRun();
   resetGameFlags();
   resetUpgradeState();
   resetRunSubmission();
   clearDamageNumbers();
 
   // Reset the run-scoped UI state the modals key off
+  uiState.showGrimoire =
+    uiState.showRecords =
+    uiState.showSettings =
+    uiState.showHowTo =
+    uiState.showOnboarding =
+      false;
+  uiState.insideDefragZone = uiState.insideLeakZone = uiState.insideOverclockZone = false;
+  uiState.shrineFireTimer = uiState.shrineSpeedTimer = uiState.magnaPulseTimer = 0;
+  uiState.toast = '';
+  uiState.callout = '';
+  resetWayfinding();
+  uiState.lastRun = null;
+  uiState.launch = null;
+  uiState.menuShield = 0;
   uiState.isGameOver = false;
   uiState.isVictory = false;
   uiState.lastPayout = { collected: 0, bonus: 0, total: 0 };
@@ -84,7 +114,11 @@ export function resetRun(): void {
   uiState.secondChanceUsed = false;
   uiState.showVictoryChoice = false;
   uiState.showChestCeremony = false;
+  uiState.chestRewards = [];
+  uiState.cacheFeed = [];
   uiState.showProtocolChoice = false;
+  uiState.showProtocolTip = false;
+  uiState.protocolChoices = [];
   uiState.overloadActive = false;
   uiState.overloadTimer = 0;
   uiState.overloadCharge = 0;

@@ -1,14 +1,13 @@
-import { world } from '../core/world';
+import { world, type Entity } from '../core/world';
 import * as THREE from 'three';
-import { spawnEnemy, EnemyType, spawnEnemyProjectile } from '../core/factories';
+import { advanceSalvo, SHOT_LIFETIME } from './salvo';
+import { spawnEnemy, spawnEnemyProjectile } from '../core/factories';
+import { EnemyType } from '../core/enemyTypes';
 
 const RANGED_RANGE_SQ = 7.5 * 7.5;
 const RANGED_MIN_SQ = 4.5 * 4.5;
 const RANGED_COOLDOWN = 2.2;
 const RANGED_WINDUP = 0.45;
-const RANGED_BOLT_SPEED = 6.0;
-const RANGED_BOLT_DAMAGE = 7;
-const BULLET_COLOR = 0xff44aa;
 const SPITTER_LOB_SPEED = 9.0;
 const SPITTER_LOB_DURATION = 0.7;
 const DASH_WINDUP = 0.45;
@@ -24,26 +23,26 @@ const TRASH_INTERVAL = 5.0;
 const TRASH_BURST = 4;
 const AURA_SHIELD_MAX = 60;
 const AURA_REGEN = 30;
-const AURA_GRANT = 0;
 const ABILITY_ENEMY_CAP = 2500;
 
-const _abled: any[] = [];
-const _players: any[] = [];
+const _abled: Entity[] = [];
+const _players: Entity[] = [];
 const _tmp = new THREE.Vector3();
 
 export function EnemyAbilitySystem(dt: number, scene: THREE.Scene) {
   _players.length = 0;
   for (const p of world.with('isPlayer', 'position', 'health')) {
-    if (p.health && p.health.current > 0) _players.push(p);
+    if (!p.away && p.health && p.health.current > 0) _players.push(p);
   }
 
   _abled.length = 0;
   for (const e of world.with('abilityKind', 'position', 'health')) {
-    if (e.health && e.health.current > 0) _abled.push(e);
+    if (!e.isICE && e.health && e.health.current > 0) _abled.push(e);
   }
 
   for (let i = 0; i < _abled.length; i++) {
     const e = _abled[i];
+    if (e.abilityTimer === undefined) continue;
 
     if (e.telegraph !== undefined && e.telegraph > 0) {
       e.telegraph -= dt;
@@ -52,7 +51,7 @@ export function EnemyAbilitySystem(dt: number, scene: THREE.Scene) {
 
     switch (e.abilityKind) {
       case 'ranged': {
-        let nearestPlayer: any = null;
+        let nearestPlayer: Entity | null = null;
         let minDistSq = Infinity;
         for (let p = 0; p < _players.length; p++) {
           const pl = _players[p];
@@ -63,6 +62,26 @@ export function EnemyAbilitySystem(dt: number, scene: THREE.Scene) {
             minDistSq = dsq;
             nearestPlayer = pl;
           }
+        }
+
+        if (e.enemyType !== 'spitter') {
+          const attack = advanceSalvo(e, nearestPlayer, dt);
+          if (!attack) break;
+          for (const offset of attack.angles) {
+            const yaw = (e.rotationY ?? 0) + offset;
+            const bolt = spawnEnemyProjectile(
+              scene,
+              e.position.x,
+              e.position.z,
+              Math.sin(yaw) * attack.speed,
+              Math.cos(yaw) * attack.speed,
+              attack.damage,
+              attack.color,
+            );
+            if (bolt) bolt.maxLife = SHOT_LIFETIME;
+          }
+
+          break;
         }
 
         if (e.lobbing && e.lobbing > 0) {
@@ -78,40 +97,19 @@ export function EnemyAbilitySystem(dt: number, scene: THREE.Scene) {
 
           if (e.abilityTimer <= 0) {
             if (e.winding) {
-              if (e.enemyType === 'spitter') {
-                if (nearestPlayer) {
-                  _tmp.set(
-                    nearestPlayer.position.x - e.position.x + nearestPlayer.velocity.x * 0.15,
-                    0,
-                    nearestPlayer.position.z - e.position.z + nearestPlayer.velocity.z * 0.15,
-                  );
-                  _tmp.normalize();
-                  e.velocity.x = _tmp.x * SPITTER_LOB_SPEED;
-                  e.velocity.z = _tmp.z * SPITTER_LOB_SPEED;
-                  e.lobbing = SPITTER_LOB_DURATION;
-                }
-              } else if (nearestPlayer) {
+              if (nearestPlayer) {
                 _tmp.set(
                   nearestPlayer.position.x - e.position.x + nearestPlayer.velocity.x * 0.15,
                   0,
                   nearestPlayer.position.z - e.position.z + nearestPlayer.velocity.z * 0.15,
                 );
                 _tmp.normalize();
-                spawnEnemyProjectile(
-                  scene,
-                  e.position.x,
-                  e.position.z,
-                  _tmp.x * RANGED_BOLT_SPEED,
-                  _tmp.z * RANGED_BOLT_SPEED,
-                  RANGED_BOLT_DAMAGE,
-                  BULLET_COLOR,
-                );
+                e.velocity.x = _tmp.x * SPITTER_LOB_SPEED;
+                e.velocity.z = _tmp.z * SPITTER_LOB_SPEED;
+                e.lobbing = SPITTER_LOB_DURATION;
               }
               e.winding = false;
               e.telegraph = 0;
-              if (e.enemyType !== 'spitter') {
-                e.abilityTimer = RANGED_COOLDOWN + Math.random() * 0.8;
-              }
             } else {
               e.winding = true;
               e.telegraph = RANGED_WINDUP;
@@ -120,7 +118,7 @@ export function EnemyAbilitySystem(dt: number, scene: THREE.Scene) {
           }
         }
 
-        if (e.enemyType === 'spitter' && nearestPlayer && !(e.lobbing && e.lobbing > 0)) {
+        if (nearestPlayer && !(e.lobbing && e.lobbing > 0)) {
           const dx = nearestPlayer.position.x - e.position.x;
           const dz = nearestPlayer.position.z - e.position.z;
           const dsq = dx * dx + dz * dz;
@@ -158,7 +156,7 @@ export function EnemyAbilitySystem(dt: number, scene: THREE.Scene) {
           case 'windup': {
             e.abilityTimer -= dt;
             if (e.abilityTimer <= 0) {
-              let nearest: any = null;
+              let nearest: Entity | null = null;
               let minDsq = Infinity;
               for (let p = 0; p < _players.length; p++) {
                 const pl = _players[p];
@@ -262,7 +260,4 @@ export function EnemyAbilitySystem(dt: number, scene: THREE.Scene) {
       }
     }
   }
-
-  void _tmp;
-  void AURA_GRANT;
 }

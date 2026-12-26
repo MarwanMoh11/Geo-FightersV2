@@ -1,11 +1,11 @@
 <script lang="ts">
   import { uiState } from '../core/UIState.svelte.ts';
-  import { applyUpdate } from '../core/pwa';
+  import { applyUpdate, canApplyUpdate } from '../core/pwa';
 </script>
 
 <!-- New build available (service worker updated in the background) -->
-{#if uiState.needsRefresh}
-  <div class="update-toast glass">
+{#if uiState.needsRefresh && canApplyUpdate()}
+  <div class="update-toast glass" role="status">
     <span class="update-text">New version ready</span>
     <button class="update-btn" onclick={applyUpdate}>Refresh</button>
   </div>

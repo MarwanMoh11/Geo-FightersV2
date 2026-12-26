@@ -3,7 +3,7 @@
   // bridge SRC (left edge) to SINK (right edge). Powered tiles glow live.
   // High security lets the ICE periodically scramble a powered node behind
   // you. Pure tap gameplay — born mobile.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
 
   interface Props {
     sec: number;
@@ -16,7 +16,9 @@
     win: () => void;
     flash: (msg: string) => void;
   }
-  let { sec, overclock, mercy, running, corrupt, coach = false, win, flash }: Props = $props();
+  let { running, coach = false, win, flash, ...rules }: Props = $props();
+  // Each breach mounts a fresh game. Keep its rules fixed as the shell changes phase.
+  const { sec, overclock, mercy, corrupt } = untrack(() => ({ ...rules }));
 
   const W = 5 + (sec >= 2 ? 1 : 0);
   const H = 4 + (sec >= 3 ? 1 : 0);
@@ -237,7 +239,12 @@
           class:powered={tile.powered}
           class:zapped={corruptFx?.r === r && corruptFx?.c === c}
           class:hint={hintTile?.r === r && hintTile?.c === c}
-          onpointerdown={() => tapTile(r, c)}
+          aria-label={`Row ${r + 1}, column ${c + 1}, ${tile.conn
+            .map((connected, i) => (connected ? ['up', 'right', 'down', 'left'][i] : ''))
+            .filter(Boolean)
+            .join(' and ')}${tile.powered ? ', powered' : ''}`}
+          disabled={!running}
+          onclick={() => tapTile(r, c)}
         >
           {#if tile.conn[0]}<span class="arm n"></span>{/if}
           {#if tile.conn[1]}<span class="arm e"></span>{/if}

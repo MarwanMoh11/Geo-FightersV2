@@ -23,13 +23,10 @@ import * as THREE from 'three';
 import { world } from './world';
 import { uiState } from './UIState.svelte.ts';
 import { updateVirtualJoystick, resetVirtualJoystick } from '../systems/InputSystem';
-import {
-  debugGrantWeapon,
-  upgradeRandomOwnedWeapon,
-  grantAllExploitsDebug,
-} from '../systems/UpgradeSystem';
+import { debugGrantWeapon, upgradeRandomOwnedWeapon } from '../systems/UpgradeSystem';
 import { getSpawnerDebugInfo } from '../systems/TimelineSpawner';
-import { spawnEnemy, EnemyType } from './factories';
+import { spawnEnemy } from './factories';
+import { EnemyType } from './enemyTypes';
 import { getExploitById } from './ExploitRegistry';
 
 /**
@@ -131,7 +128,6 @@ function grantBuild(tier: 'mid' | 'late'): string {
     const name = upgradeRandomOwnedWeapon();
     if (name) granted.push(name);
   }
-  grantAllExploitsDebug();
   return `${tier} build: +${extraWeapons.length} weapons, +${granted.length} levels`;
 }
 

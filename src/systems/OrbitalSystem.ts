@@ -1,155 +1,114 @@
-import { dlog } from '../core/debug';
-import { world } from '../core/world';
-import * as THREE from 'three';
+import { swarmCenter } from './weaponMotion';
+import { world, type Entity } from '../core/world';
 import { createCustomProjectileMesh } from '../core/projectileVisuals';
+import { Vector3, type Scene } from 'three';
 
-const ORBIT_RADIUS = 3.5;
-// ... (rest of constants and OrbitalSystem unchanged)
-const ORBIT_SPEED = 2.5; // Radians per second
-
-// Track orbital angle globally
-let globalOrbitAngle = 0;
-
-/**
- * Per-frame orbital tick: rotate each orbital projectile around its owner
- * player, spacing orbitals of the same weapon type evenly.
- *
- * @param {number} dt - delta time since last frame in seconds
- */
+/** Release history each half-second. An orbit can hit the same boss on its
+ * next pass, and a long run cannot accumulate thousands of old enemy ids. */
+const groups = new WeakMap<Entity, Entity[]>();
 export function OrbitalSystem(dt: number) {
-  // Map every player by id so each orbital can orbit its own owner. Previously
-  // this only used the first player, so in co-op a second player's orbitals
-  // were skipped entirely (frozen at spawn) and any that did update circled the
-  // wrong player.
-  const playersById = new Map<number, { position: THREE.Vector3 }>();
-  for (const p of world.with('isPlayer', 'position')) {
-    if (p.id !== undefined) playersById.set(p.id, p);
-  }
-  if (playersById.size === 0) return;
-
-  // Update global angle
-  globalOrbitAngle += ORBIT_SPEED * dt;
-
-  // Get all orbitals
-  const orbitals = Array.from(world.with('isOrbital', 'position', 'transform', 'orbitalData'));
-
-  for (let i = 0; i < orbitals.length; i++) {
-    const entity = orbitals[i];
-    const ownerId = entity.orbitalData?.ownerId;
-    if (ownerId === undefined) continue;
-    const owner = playersById.get(ownerId);
-    if (!owner) continue;
-
-    // Find other orbitals of the same owner + weapon type to space them evenly
-    const sameWeaponOrbitals = orbitals.filter(
-      (o) => o.orbitalData?.ownerId === ownerId && o.weaponId === entity.weaponId,
-    );
-    const idx = sameWeaponOrbitals.indexOf(entity);
-    const total = sameWeaponOrbitals.length;
-
-    if (total === 0 || idx === -1) continue;
-
-    const angleOffset = (idx / total) * Math.PI * 2;
-
-    // Customize radius and rotation based on weapon type
-    const isBlade = entity.weaponId === 'photon_blades' || entity.weaponId === 'photon_curtain';
-    const orbitRadius = isBlade ? 5.0 : 3.5;
-    const direction = isBlade ? -1.0 : 1.0;
-    const speedMult = isBlade ? 0.85 : 1.0;
-    const angle = globalOrbitAngle * direction * speedMult + angleOffset;
-
-    // Position around the orbital's own owner
-    entity.position.x = owner.position.x + Math.cos(angle) * orbitRadius;
-    entity.position.z = owner.position.z + Math.sin(angle) * orbitRadius;
-    entity.position.y = 0.8;
-
-    // Rotate mesh to face tangent
-    if (entity.transform) {
-      entity.transform.rotation.y = -angle + Math.PI / 2;
+  for (const orb of world.with('isOrbital')) {
+    const data = orb.orbitalData;
+    if (!data || !orb.transform) continue;
+    const owner = world.get(data.ownerId);
+    if (!owner) {
+      orb.transform.removeFromParent();
+      world.remove(orb);
+      continue;
     }
+    const active = !owner.away && !owner.isDiving && (owner.health?.current ?? 0) > 0;
+    orb.transform.visible = active;
+    if (!active) continue;
+    orb.tick = (orb.tick ?? 0) + dt;
+    if (orb.tick >= 0.5) {
+      orb.tick -= 0.5;
+      if (orb.projectile) orb.projectile.hitList.length = 0;
+    }
+    data.angle = (data.angle + dt * data.orbitSpeed) % (2 * Math.PI);
+    if (data.swarmX !== undefined) {
+      const gain = 1 - Math.exp(-5 * dt);
+      data.shiftX = (data.shiftX ?? 0) + (data.swarmX - (data.shiftX ?? 0)) * gain;
+      data.shiftZ = (data.shiftZ ?? 0) + (data.swarmZ! - (data.shiftZ ?? 0)) * gain;
+    }
+    orb.position.set(
+      owner.position.x + (data.shiftX ?? 0) + Math.cos(data.angle) * data.orbitRadius,
+      0.8,
+      owner.position.z + (data.shiftZ ?? 0) + Math.sin(data.angle) * data.orbitRadius,
+    );
+    orb.transform.rotation.y = -data.angle + Math.PI / 2;
   }
 }
 
-/**
- * Spawn orbital projectiles around the player
- */
-export function spawnOrbitalProjectile(
-  scene: THREE.Scene,
-  owner: any,
+/** Only re-space a group when the equipped count changes, never per orb per frame. */
+export function syncOrbitals(
+  scene: Scene,
+  gun: Entity,
+  owner: Entity,
   count: number,
   damage: number,
-  color: number,
-  _visualStyle: string,
-  bulletWidth: number,
-  bulletLength: number,
-  _orbitSpeed: number,
-  weaponId: string = '',
+  width: number,
+  length: number,
+  area: number,
 ) {
-  // Count existing orbitals for this owner and weapon type
-  const existing = Array.from(world.with('isOrbital', 'orbitalData')).filter(
-    (e) => e.orbitalData?.ownerId === owner.id && e.weaponId === weaponId,
-  );
-
-  const toSpawn = count - existing.length;
-  if (toSpawn <= 0) return;
-
-  dlog(`[Orbital] Spawning ${toSpawn} new orbitals for count=${count}`);
-
-  for (let i = 0; i < toSpawn; i++) {
-    // Generate tangent facing direction for initial mesh orientation
-    const angle = (i / count) * Math.PI * 2;
-    const tangentDir = new THREE.Vector3(-Math.sin(angle), 0, Math.cos(angle));
-
-    const mesh = createCustomProjectileMesh(weaponId, color, bulletWidth, bulletLength, tangentDir);
-
-    // Initial position at player
-    mesh.position.copy(owner.position);
-    mesh.position.y = 0.8;
-    mesh.castShadow = false;
-
-    scene.add(mesh);
-
-    // No Rapier body: orbitals are isProjectile, so CollisionSystem's spatial
-    // grid sweep resolves their hits (pierce 999 keeps them alive).
-    world.add({
-      isOrbital: true,
-      isProjectile: true,
-      weaponId: weaponId,
-      ownerConnId: owner.connectionId, // kill credit (co-op scoreboard)
-      position: mesh.position,
-      velocity: new THREE.Vector3(0, 0, 0),
-      transform: mesh,
-      damage: damage,
-      orbitalData: {
-        ownerId: owner.id,
-        angle: 0,
-        orbitSpeed: 0,
-        orbitRadius: ORBIT_RADIUS,
-      },
-      projectile: {
-        pierce: 999,
-        explodeRadius: 0,
-        knockback: 5,
-        hitList: [],
-        spinSpeed: 0,
-      },
-      lifeTimer: 0,
-      maxLife: 9999,
-    });
+  if (!owner.id || !gun.weapon || !gun.weaponId) return;
+  const curtain = gun.weaponId === 'photon_curtain';
+  if (curtain) count = Math.max(10, count);
+  const swarm = gun.weaponId === 'swarm_intelligence' ? swarmCenter(owner) : null;
+  const list = groups.get(gun) ?? [];
+  if (!groups.has(gun)) groups.set(gun, list);
+  for (let i = list.length - 1; i >= 0; i--)
+    if (world.get(list[i].id!) !== list[i]) list.splice(i, 1);
+  const sizeChanged = list.length !== count;
+  const angle = list[0]?.orbitalData?.angle ?? 0;
+  while (list.length > count) {
+    const orb = list.pop()!;
+    orb.transform?.removeFromParent();
+    world.remove(orb);
   }
-}
-
-/**
- * Remove all orbital projectiles belonging to a specific player.
- *
- * @param {number} ownerId - the player entity id whose orbitals to remove
- * @param {THREE.Scene} scene - the Three.js scene to remove meshes from
- */
-export function removePlayerOrbitals(ownerId: number, scene: THREE.Scene) {
-  for (const entity of world.with('isOrbital', 'orbitalData', 'transform')) {
-    if (entity.orbitalData?.ownerId === ownerId) {
-      if (entity.transform) scene.remove(entity.transform);
-      world.remove(entity);
+  const blade = gun.weaponId === 'photon_blades' || gun.weaponId === 'photon_curtain';
+  while (list.length < count) {
+    const mesh = createCustomProjectileMesh(
+      gun.weaponId,
+      gun.weapon.bulletColor,
+      width,
+      length,
+      new Vector3(0, 0, 1),
+    );
+    mesh.position.copy(owner.position);
+    mesh.castShadow = false;
+    scene.add(mesh);
+    list.push(
+      world.add({
+        isOrbital: true,
+        isProjectile: true,
+        weaponId: gun.weaponId,
+        ownerConnId: owner.connectionId,
+        position: mesh.position,
+        velocity: new Vector3(),
+        transform: mesh,
+        color: gun.weapon.bulletColor,
+        damage,
+        orbitalData: {
+          ownerId: owner.id,
+          angle: 0,
+          orbitSpeed: blade ? -2.125 : 2.5,
+          orbitRadius: blade ? 5 : 3.5,
+        },
+        projectile: { pierce: 999, explodeRadius: 0, knockback: 5, hitList: [] },
+      }),
+    );
+  }
+  for (let i = 0; i < list.length; i++) {
+    const orb = list[i];
+    if (sizeChanged) orb.orbitalData!.angle = angle + (i / count) * Math.PI * 2;
+    const data = orb.orbitalData!;
+    if (swarm) {
+      data.swarmX = swarm.x;
+      data.swarmZ = swarm.z;
     }
+    orb.hitRadius = curtain
+      ? Math.max(0.54 * area, 5 * Math.sin(Math.PI / count))
+      : (blade ? 0.54 : 0.42) * area;
+    orb.damage = damage;
   }
 }

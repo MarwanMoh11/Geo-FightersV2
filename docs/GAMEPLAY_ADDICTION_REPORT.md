@@ -1,5 +1,7 @@
 # GeoFighters — Gameplay Report: Making It Insanely Addictive
 
+> Historical planning document. See the [release guide](RELEASE.md) for the current build and deployment procedure.
+
 Research-driven feature roadmap for taking GeoFighters from "solid survivors-like"
 to "can't-stop-playing". Every recommendation is mapped to the existing codebase
 so it's an implementation plan, not a wish list.

@@ -55,3 +55,19 @@ Firefox*profile.json
 geofighters-crazygames.zip
 geofighters-crazygames/
 covers/
+
+# Generated Capacitor output left when switching from the native branch
+/ios/App/App/public/
+/ios/App/App/capacitor.config.json
+/ios/App/App/config.xml
+/ios/**/xcuserdata/
+/ios/capacitor-cordova-ios-plugins/
+
+# Local signaling server and browser test output
+/leaderboard.json
+/leaderboard.json.tmp
+/test-results/
+/playwright-report/
+
+# Reproducible client and signaling release archives
+/releases/

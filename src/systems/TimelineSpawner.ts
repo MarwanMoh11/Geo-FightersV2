@@ -1,23 +1,9 @@
-/**
- * TimelineSpawner — Vampire Survivors quota engine (Phase 1.97 HORDE)
- *
- * The VS loop, ported exactly:
- *   1. Every wave tick, count the living horde.
- *   2. Below the wave's minimum-alive quota → fill the deficit IMMEDIATELY
- *      from the wave pool. Killing fast never empties the screen; it makes
- *      the game feed you more. (Far enemies despawn in EnemySystem and get
- *      recycled here next tick — VS's reposition behavior for free.)
- *   3. At/above quota → still spawn one of each pool type, so pressure
- *      trickles upward between waves.
- *   4. Scripted swarms (closing rings, line walls) and a fixed elite
- *      schedule fire on their own clocks.
- *
- * Corruption, curse, co-op party size and endless mode scale the quota and
- * tick rate — the same knobs VS's Curse and Hyper Mode turn.
- */
-
-import { world } from '../core/world';
-import { spawnEnemy, EnemyType } from '../core/factories';
+/** Host-owned wave quotas, scripted formations and endless encounters. */
+import type { Scene } from 'three';
+import { DEBUG, MAX_MODE } from '../core/debug';
+import { world, type Entity } from '../core/world';
+import { spawnEnemy } from '../core/factories';
+import { EnemyType } from '../core/enemyTypes';
 import {
   getWave,
   pickFromPool,
@@ -26,327 +12,372 @@ import {
   ENDLESS_GROWTH,
   ENDLESS_SWARM,
   ENDLESS_ELITES,
+  type SwarmEvent,
 } from '../core/SpawnTimeline';
-import { getCurrentLevel } from '../core/LevelData';
+import { collideAABB, getBlockingObstacles, getCurrentLevel } from '../core/LevelData';
 import { getViewExtents } from './CameraSystem';
+import { BOSS_SPAWN_TIME, LEVEL_DURATION } from './ChestSystem';
 import { uiState, announce } from '../core/UIState.svelte.ts';
 import { partySpawnMultiplier } from '../core/difficulty';
 import { corruptionDensity } from '../core/corruption';
-import * as THREE from 'three';
 
-// --- CONFIGURATION ---
-// THE PIT: 600 (was 400, owner requested +50% across the board). The arena
-// renders in ~30 static draw calls (vs ~120 in the old slums) and the P1.98
-// pass held 330-340 alive at 60fps on the heavier map, so there was headroom
-// to spend on the horde. FPS-VERIFY THIS CAP LIVE before shipping — if a
-// low-end device dips at min 8-9, the fallback lever is lowering this and
-// raising wave hpMult in SpawnTimeline.ts instead.
 const MAX_ENEMIES = 2500;
+const MAX_FORMATION_ENEMIES = MAX_ENEMIES + 150;
 const MAX_FILL_PER_TICK = 120;
-const STAGE_END = 600; // FinaleBoss owns 10:00
+const SPAWN_MARGIN = 4;
+const MIN_DISTANCE_SQ = 10 * 10;
+const EPSILON = 1e-8;
+const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+const players: Entity[] = [];
+const push = { x: 0, z: 0 };
+type Point = { x: number; z: number };
 
-const _spawnerPlayers: any[] = [];
-
-// --- VAMPIRE-SURVIVORS EDGE SPAWNING ---
-// Enemies materialize just OUTSIDE the visible screen, all around the player,
-// and immediately close in — the VS density feel. The camera publishes its live
-// on-screen half-extents; we drop the horde on the ellipse just past that edge
-// so it's always near you and on-screen within a step, never scattered across a
-// far corner of the arena where it reads as empty.
-const SPAWN_MARGIN = 4; // units just past the visible edge (off-screen, but close)
-
-function clampToArena(v: number, half: number): number {
-  const lim = half - 2; // keep off the walls
-  return v < -lim ? -lim : v > lim ? lim : v;
+function arenaCount() {
+  return world.count('isEnemy') - world.count('isICE');
 }
 
-/**
- * A point just outside the visible screen rectangle, around the player.
- * When a heading is given (the player's velocity), ~55% of spawns bias into it
- * (arc ±70°) so the screen you're running toward stays thick — you run INTO the
- * horde — while the rest surround from all sides.
- */
+/** Boss reinforcements share the regular horde budget. */
+export function reinforcementRoom() {
+  return Math.max(0, MAX_ENEMIES - arenaCount());
+}
+
+function formationRoom() {
+  // The main loop spawns the finale after its coincident 8:00 ring.
+  const waitingForBoss =
+    gameTime + EPSILON >= BOSS_SPAWN_TIME && gameTime < LEVEL_DURATION && !world.count('isBoss');
+  return MAX_FORMATION_ENEMIES - arenaCount() - (waitingForBoss ? 1 : 0);
+}
+
+function spawnArea() {
+  const level = getCurrentLevel();
+  const { halfX, halfZ } = getViewExtents();
+  const limitX = level.mapWidth / 2 - 2;
+  const limitZ = level.mapHeight / 2 - 2;
+  return {
+    limitX,
+    limitZ,
+    // Allow the camera's two-unit lead without popping in at a diagonal.
+    edgeX: Math.min(halfX + 2, limitX),
+    edgeZ: Math.min(halfZ + 2, limitZ),
+    rx: Math.min(halfX + SPAWN_MARGIN, limitX),
+    rz: Math.min(halfZ + SPAWN_MARGIN, limitZ),
+    obstacles: getBlockingObstacles(),
+  };
+}
+type Area = ReturnType<typeof spawnArea>;
+
+function clear(
+  x: number,
+  z: number,
+  area: Area,
+  party: readonly Entity[],
+  radius = 0.5,
+  hidden = false,
+) {
+  if (Math.abs(x) > area.limitX || Math.abs(z) > area.limitZ) return false;
+  for (const p of party) {
+    const dx = x - p.position.x,
+      dz = z - p.position.z;
+    if (dx * dx + dz * dz < MIN_DISTANCE_SQ) return false;
+    if (
+      hidden &&
+      Math.abs(dx) + EPSILON < area.edgeX + radius &&
+      Math.abs(dz) + EPSILON < area.edgeZ + radius
+    )
+      return false;
+  }
+  for (const o of area.obstacles) {
+    if (collideAABB(x, z, radius, o, push)) return false;
+  }
+  return true;
+}
+
+/** Rotate obstructed angles back into playable space. Clamping each component
+ * pinned entire swarms onto a single corner, often on top of a pilot. */
+function ringPoint(
+  px: number,
+  pz: number,
+  angle: number,
+  area: Area,
+  party: readonly Entity[],
+  radius = 0.5,
+  hidden = false,
+) {
+  const margin = hidden ? radius : 0;
+  for (let attempt = 0; attempt < (hidden ? 36 : 24); attempt++, angle += GOLDEN_ANGLE) {
+    const dx = Math.cos(angle) * area.rx;
+    const dz = Math.sin(angle) * area.rz;
+    // Keep the preferred arc wherever it already clears the view. Extend
+    // just the diagonals to the first edge of the visible rectangle.
+    const edge = Math.min(
+      (area.edgeX + margin) / Math.abs(dx),
+      (area.edgeZ + margin) / Math.abs(dz),
+    );
+    const scale = Math.max(edge, attempt < 12 ? 1 : attempt < 24 ? 1.35 : 1.85);
+    const x = px + dx * scale;
+    const z = pz + dz * scale;
+    if (
+      (x - px) ** 2 + (z - pz) ** 2 >= MIN_DISTANCE_SQ &&
+      clear(x, z, area, party, radius, hidden)
+    )
+      return { x, z };
+  }
+  // Never place a contact hit on a player when the whole perimeter is blocked.
+  return undefined;
+}
+
+/** Keep reinforcements outside the party's view. If an unusually spread-out
+ * party covers the whole map, the mandatory boss still gets a safe entrance. */
+export function finaleEntrance(
+  anchor: Point,
+  party: readonly Entity[],
+  radius: number,
+  heading?: number,
+) {
+  const area = spawnArea();
+  const angle =
+    heading === undefined ? Math.random() * Math.PI * 2 : heading + (Math.random() - 0.5) * 1.3;
+  const p = ringPoint(anchor.x, anchor.z, angle, area, party, radius, true);
+  if (p || heading !== undefined) return p;
+  // A cornered pilot can be boxed in by teammates' cameras. Approach a
+  // different pilot before considering a visible entrance. This runs only
+  // for the single mandatory boss, never for a horde or a reinforcement.
+  for (const pilot of party) {
+    const { x, z } = pilot.position;
+    if (x === anchor.x && z === anchor.z) continue;
+    const site = ringPoint(x, z, angle, area, party, radius, true);
+    if (site) return site;
+  }
+  return ringPoint(anchor.x, anchor.z, angle, area, party, radius);
+}
+
 export function edgeSpawnPos(
   px: number,
   pz: number,
   biasX = 0,
   biasZ = 0,
-): { x: number; z: number } {
-  const { halfX, halfZ } = getViewExtents();
-  const rx = halfX + SPAWN_MARGIN;
-  const rz = halfZ + SPAWN_MARGIN;
-  let ang = Math.random() * Math.PI * 2;
-  if (Math.hypot(biasX, biasZ) > 0.05 && Math.random() < 0.55) {
-    ang = Math.atan2(biasZ, biasX) + (Math.random() - 0.5) * (Math.PI * 0.78);
-  }
-  const level = getCurrentLevel();
-  return {
-    x: clampToArena(px + Math.cos(ang) * rx, level.mapWidth / 2),
-    z: clampToArena(pz + Math.sin(ang) * rz, level.mapHeight / 2),
-  };
+  area = spawnArea(),
+  party: readonly Entity[] = [],
+): Point | undefined {
+  // Bias 55% of the approach arc into the player's heading.
+  const angle =
+    biasX * biasX + biasZ * biasZ > 0.05 ** 2 && Math.random() < 0.55
+      ? Math.atan2(biasZ, biasX) + (Math.random() - 0.5) * Math.PI * 0.78
+      : Math.random() * Math.PI * 2;
+  return ringPoint(px, pz, angle, area, party);
 }
 
-/** Spawn one enemy just off-screen, biased into the player's heading. */
-function spawnAtEdge(
-  scene: THREE.Scene,
-  player: { position: THREE.Vector3; velocity?: THREE.Vector3 },
-  type: EnemyType,
-  hpMult: number,
-  speedMult: number = 1,
-): ReturnType<typeof spawnEnemy> {
-  const v = player.velocity;
-  const p = edgeSpawnPos(player.position.x, player.position.z, v?.x ?? 0, v?.z ?? 0);
-  return spawnEnemy(scene, p.x, p.z, type, hpMult, speedMult);
-}
-
-// --- STATE ---
 let gameTime = 0;
 let tickTimer = 0;
+let minAlive = 0;
 let swarmIdx = 0;
 let eliteIdx = 0;
-let nextEndlessSwarmAt = STAGE_END + 30;
-let nextEndlessEliteAt = STAGE_END + 15;
-let endlessEliteRotation = 0;
+let endlessSwarms = 0;
+let endlessElites = 0;
 
-/**
- * Reset all spawner state for a fresh run.
- */
-export function resetTimelineSpawner(): void {
-  gameTime = 0;
-  tickTimer = 0;
-  swarmIdx = 0;
-  eliteIdx = 0;
-  nextEndlessSwarmAt = STAGE_END + 30;
-  nextEndlessEliteAt = STAGE_END + 15;
-  endlessEliteRotation = 0;
+function elapsedEvents(t: number, schedule: { first: number; interval: number }) {
+  return t < schedule.first ? 0 : Math.floor((t - schedule.first) / schedule.interval) + 1;
 }
 
-// --- MAIN SYSTEM ---
-/**
- * Main spawner tick: fills the horde to the current wave's quota, fires scripted
- * swarms and elite schedules, and scales difficulty over time.
- *
- * @param {number} dt - delta time since last frame in seconds
- * @param {THREE.Scene} scene - the Three.js scene to spawn enemies into
- * @returns {void}
- */
-export function TimelineSpawnerSystem(dt: number, scene: THREE.Scene): void {
-  _spawnerPlayers.length = 0;
-  for (const p of world.with('isPlayer', 'position')) _spawnerPlayers.push(p);
-  if (_spawnerPlayers.length === 0) return;
-  const player = _spawnerPlayers[Math.floor(Math.random() * _spawnerPlayers.length)];
+/** Continue a shared run without replaying past formations or resetting the elite rotation. */
+export function resumeTimeline(t: number) {
+  players.length = 0;
+  gameTime = Math.max(0, t);
+  const now = gameTime + EPSILON;
+  minAlive = getWave(now).minAlive;
+  tickTimer = swarmIdx = eliteIdx = 0;
+  while (swarmIdx < STAGE_1_SWARMS.length && STAGE_1_SWARMS[swarmIdx].at <= now) swarmIdx++;
+  while (eliteIdx < STAGE_1_ELITES.length && STAGE_1_ELITES[eliteIdx].at <= now) eliteIdx++;
+  endlessSwarms = elapsedEvents(now, ENDLESS_SWARM);
+  endlessElites = elapsedEvents(now, ENDLESS_ELITES);
+}
 
+export function resetTimelineSpawner() {
+  resumeTimeline(0);
+}
+
+export function TimelineSpawnerSystem(dt: number, scene: Scene) {
   gameTime += dt;
-
-  const isMaxMode = !!(window as any).__MAX_MODE;
-  let minAlive: number;
-  let interval: number;
-  let hpMult: number;
-  let speedMult: number;
-  // Guard against TS "used before assigned" in the fill tick below (wave is
-  // only assigned in the non-max branch, but never accessed in the max branch).
-  const wave = getWave(Math.min(gameTime, STAGE_END - 1));
-  if (isMaxMode) {
-    // ?max stress-test: saturate the arena at MAX_ENEMIES immediately.
-    minAlive = MAX_ENEMIES - 10;
-    interval = 0.05;
-    hpMult = 15.0;
-    speedMult = 1;
-  } else {
-    const corruptionMult = corruptionDensity(uiState.corruption);
-    const curseMult = (player as { stats?: { curse?: number } }).stats?.curse ?? 1.0;
-    const partyMult = partySpawnMultiplier();
-    const pressure = corruptionMult * curseMult * partyMult;
-
-    const wave = getWave(Math.min(gameTime, STAGE_END - 1));
-    minAlive = wave.minAlive;
-    interval = wave.interval;
-    hpMult = wave.hpMult;
-    speedMult = wave.speedMult;
-    if (uiState.endlessMode && gameTime > STAGE_END) {
-      const extraMin = (gameTime - STAGE_END) / 60;
-      minAlive = Math.min(
-        ENDLESS_GROWTH.minAliveCap,
-        minAlive + extraMin * ENDLESS_GROWTH.minAlivePerMinute,
-      );
-      // COMPOUNDING, not additive — the player's build has a hard ceiling, so
-      // a flat step per minute just meant endless never ended. See
-      // ENDLESS_GROWTH for the curve this produces.
-      hpMult *= Math.pow(1 + ENDLESS_GROWTH.hpMultPerMinute, extraMin);
-      interval = Math.max(ENDLESS_GROWTH.intervalFloor, interval - extraMin * 0.02);
-      // Speed was frozen at wave 9's 1.3 forever. Capped, so the squeeze comes
-      // from bulk and density rather than an unoutrunnable horde.
-      speedMult = Math.min(
-        ENDLESS_GROWTH.speedCap,
-        speedMult + extraMin * ENDLESS_GROWTH.speedPerMinute,
-      );
-    }
-    minAlive = Math.min(MAX_ENEMIES - 20, Math.round(minAlive * pressure));
-    interval = interval / Math.max(1, (pressure - 1) * 0.5 + 1);
-  }
-
-  if (!isMaxMode) {
-    // Scripted swarms + elites run on their own clocks (skipped in max mode)
-    fireScriptedEvents(scene, player.position, hpMult);
-  }
-
-  // Wave tick
   tickTimer -= dt;
-  if (tickTimer > 0) return;
-  tickTimer = interval;
+  const now = gameTime + EPSILON;
+  const endless = uiState.endlessMode && now > LEVEL_DURATION;
+  const swarms = endless ? elapsedEvents(now, ENDLESS_SWARM) : 0;
+  const elites = endless ? elapsedEvents(now, ENDLESS_ELITES) : 0;
+  const maxMode = MAX_MODE && !uiState.isMultiplayer;
+  const scripted =
+    !maxMode &&
+    ((swarmIdx < STAGE_1_SWARMS.length && STAGE_1_SWARMS[swarmIdx].at <= now) ||
+      (eliteIdx < STAGE_1_ELITES.length && STAGE_1_ELITES[eliteIdx].at <= now) ||
+      swarms > endlessSwarms ||
+      elites > endlessElites);
+  if (tickTimer > EPSILON && !scripted) return;
 
-  const alive = world.count('isEnemy');
+  players.length = 0;
+  let totalCurse = 0;
+  for (const p of world.with('isPlayer', 'health')) {
+    if (p.away || !p.health || p.health.current <= 0) continue;
+    players.push(p);
+    totalCurse += p.stats?.curse ?? 1;
+  }
+  if (!players.length) {
+    // The match clock continues while every seat is disconnected.
+    if (scripted) resumeTimeline(gameTime);
+    return;
+  }
+
+  const wave = getWave(now);
+  const pressure =
+    corruptionDensity(uiState.corruption) *
+    (totalCurse / players.length) *
+    partySpawnMultiplier(players.length);
+  const extraMin = endless ? Math.max(0, (gameTime - LEVEL_DURATION) / 60) : 0;
+  const growth = (1 + ENDLESS_GROWTH.hpMultPerMinute) ** extraMin;
+  const hp = maxMode ? 15 : wave.hpMult * growth;
+  const damage = maxMode ? 15 : wave.dmgMult * growth;
+  const speed = maxMode
+    ? 1
+    : Math.min(ENDLESS_GROWTH.speedCap, wave.speedMult + extraMin * ENDLESS_GROWTH.speedPerMinute);
+  const quota = Math.min(
+    ENDLESS_GROWTH.minAliveCap,
+    wave.minAlive + extraMin * ENDLESS_GROWTH.minAlivePerMinute,
+  );
+  minAlive = maxMode ? MAX_ENEMIES - 10 : Math.min(MAX_ENEMIES - 20, Math.round(quota * pressure));
+
+  const start = Math.floor(Math.random() * players.length);
+  const area = spawnArea();
+  if (scripted) {
+    const anchor = players[start].position;
+    // Give chest bearers and minibosses priority when a ring fills the budget.
+    let message: string | undefined;
+    while (eliteIdx < STAGE_1_ELITES.length && STAGE_1_ELITES[eliteIdx].at <= now) {
+      const e = STAGE_1_ELITES[eliteIdx++];
+      if (spawnElites(scene, anchor, area, e.type, e.count, hp, speed, damage))
+        message = e.announce;
+    }
+    if (elites > endlessElites) {
+      endlessElites = elites;
+      const rotation = ENDLESS_ELITES.rotation;
+      spawnElites(
+        scene,
+        anchor,
+        area,
+        rotation[(elites - 1) % rotation.length],
+        1,
+        hp,
+        speed,
+        damage,
+      );
+    }
+    while (swarmIdx < STAGE_1_SWARMS.length && STAGE_1_SWARMS[swarmIdx].at <= now) {
+      const s = STAGE_1_SWARMS[swarmIdx++];
+      spawnSwarm(scene, anchor, area, s, s.count, hp, damage);
+    }
+    if (swarms > endlessSwarms) {
+      endlessSwarms = swarms;
+      const count = Math.min(
+        ENDLESS_SWARM.countCap,
+        Math.round(ENDLESS_SWARM.count + extraMin * ENDLESS_SWARM.countPerMinute),
+      );
+      spawnSwarm(scene, anchor, area, ENDLESS_SWARM.base, count, hp, damage);
+    }
+    if (message) announce(message);
+  }
+  if (tickTimer > EPSILON) return;
+  // Preserve fractional ticks. A cursed party can cross several deadlines
+  // in a 30 Hz frame. Cap catch-up after a stall and keep quota fills bounded.
+  const interval = maxMode
+    ? 0.05
+    : Math.max(ENDLESS_GROWTH.intervalFloor, wave.interval - extraMin * 0.02) /
+      Math.max(1, 1 + (pressure - 1) * 0.5);
+  const ticks = 1 + Math.floor((EPSILON - tickTimer) / interval);
+  tickTimer += ticks * interval;
+
+  const alive = arenaCount();
   if (alive >= MAX_ENEMIES) return;
-
-  if (alive < minAlive) {
-    // THE VS RULE: the quota is a floor. Fill the deficit now — dropped just
-    // off-screen all around the player so the horde is instantly ON you, not
-    // trickling in from a far wall.
-    const spd = speedMult;
-    const deficit = Math.min(minAlive - alive, MAX_FILL_PER_TICK, MAX_ENEMIES - alive);
-    for (let i = 0; i < deficit; i++) {
-      const type = isMaxMode
-        ? ([EnemyType.VIRUS, EnemyType.GLITCH, EnemyType.VIRUS, EnemyType.FIREWALL][
-            Math.floor(Math.random() * 4)
-          ] as EnemyType)
-        : pickFromPool(wave.pool);
-      spawnAtEdge(scene, player, type, hpMult, spd);
-    }
-  } else {
-    // At quota: one of each pool type per tick keeps pressure creeping up
-    const spd = speedMult;
-    for (const entry of (wave ?? { pool: [{ type: EnemyType.VIRUS, weight: 100 }] }).pool) {
-      if (world.count('isEnemy') >= MAX_ENEMIES) break;
-      spawnAtEdge(scene, player, entry.type, hpMult, spd);
-    }
-  }
-}
-
-// --- SCRIPTED EVENTS ---
-
-function fireScriptedEvents(scene: THREE.Scene, playerPos: THREE.Vector3, waveHp: number): void {
-  // Authored swarm list
-  while (swarmIdx < STAGE_1_SWARMS.length && gameTime >= STAGE_1_SWARMS[swarmIdx].at) {
-    const s = STAGE_1_SWARMS[swarmIdx++];
-    spawnSwarm(scene, playerPos, s.kind, s.type, s.count, waveHp * s.hpMult, s.speedMult);
-  }
-  // Authored elite list
-  while (eliteIdx < STAGE_1_ELITES.length && gameTime >= STAGE_1_ELITES[eliteIdx].at) {
-    const e = STAGE_1_ELITES[eliteIdx++];
-    spawnElitePack(scene, playerPos, e.type, e.count, waveHp);
-    if (e.announce) announce(e.announce);
-  }
-
-  // Endless continuations
-  if (!uiState.endlessMode || gameTime <= STAGE_END) return;
-  if (gameTime >= nextEndlessSwarmAt) {
-    nextEndlessSwarmAt += ENDLESS_SWARM.interval;
-    const extraMin = (gameTime - STAGE_END) / 60;
-    const count = Math.min(
-      ENDLESS_SWARM.countCap,
-      Math.round(ENDLESS_SWARM.count + extraMin * ENDLESS_SWARM.countPerMinute),
-    );
-    const b = ENDLESS_SWARM.base;
-    spawnSwarm(scene, playerPos, b.kind, b.type, count, waveHp * b.hpMult, b.speedMult);
-  }
-  if (gameTime >= nextEndlessEliteAt) {
-    nextEndlessEliteAt += ENDLESS_ELITES.interval;
-    const type = ENDLESS_ELITES.rotation[endlessEliteRotation++ % ENDLESS_ELITES.rotation.length];
-    spawnElitePack(scene, playerPos, type, 1, waveHp);
-  }
-}
-
-/**
- * Screen-relative swarms (VS):
- *   ring → THE HORDE CLOSES IN — a full circle of enemies drops evenly on the
- *          screen edge and squeezes inward from every direction at once.
- *   line → WALL OF STEEL — a solid picket spans one screen edge and marches
- *          across the view.
- */
-function spawnSwarm(
-  scene: THREE.Scene,
-  playerPos: THREE.Vector3,
-  kind: 'ring' | 'line',
-  type: EnemyType,
-  count: number,
-  hpMult: number,
-  speedMult: number,
-): void {
-  const room = MAX_ENEMIES + 150 - world.count('isEnemy'); // swarms may briefly exceed the cap
-  const n = Math.min(count, Math.max(0, room));
-  if (n <= 0) return;
-
-  const { halfX, halfZ } = getViewExtents();
-  const rx = halfX + SPAWN_MARGIN;
-  const rz = halfZ + SPAWN_MARGIN;
-  const level = getCurrentLevel();
-  const halfW = level.mapWidth / 2;
-  const halfH = level.mapHeight / 2;
-
-  if (kind === 'ring') {
-    announce('THE HORDE CLOSES IN');
-    for (let i = 0; i < n; i++) {
-      const ang = (i / n) * Math.PI * 2;
-      const e = spawnEnemy(
-        scene,
-        clampToArena(playerPos.x + Math.cos(ang) * rx, halfW),
-        clampToArena(playerPos.z + Math.sin(ang) * rz, halfH),
-        type,
-        hpMult,
-      );
-      e.moveSpeed = (e.moveSpeed ?? 1) * speedMult;
-    }
-  } else {
-    // A picket spanning the top OR bottom screen edge, sweeping across the view.
-    const side = Math.random() < 0.5 ? -1 : 1;
-    for (let i = 0; i < n; i++) {
-      const t = n <= 1 ? 0.5 : i / (n - 1);
-      const e = spawnEnemy(
-        scene,
-        clampToArena(playerPos.x + (t - 0.5) * 2 * rx, halfW),
-        clampToArena(playerPos.z + side * rz, halfH),
-        type,
-        hpMult,
-      );
-      e.moveSpeed = (e.moveSpeed ?? 1) * speedMult;
-    }
-  }
-}
-
-/** Elites stride in from just off-screen — an announced arrival at your edge. */
-function spawnElitePack(
-  scene: THREE.Scene,
-  playerPos: THREE.Vector3,
-  type: EnemyType,
-  count: number,
-  hpMult: number,
-): void {
+  const filling = alive < minAlive;
+  const count = Math.min(
+    MAX_ENEMIES - alive,
+    filling ? Math.min(minAlive - alive, MAX_FILL_PER_TICK) : wave.pool.length * Math.min(ticks, 4),
+  );
   for (let i = 0; i < count; i++) {
-    const p = edgeSpawnPos(playerPos.x, playerPos.z);
-    spawnEnemy(scene, p.x, p.z, type, hpMult);
+    // A large refill should reach separated squad members on the same tick.
+    const p = players[(start + i) % players.length];
+    const type = !filling
+      ? wave.pool[i % wave.pool.length].type
+      : maxMode
+        ? MAX_POOL[Math.floor(Math.random() * MAX_POOL.length)]
+        : pickFromPool(wave.pool);
+    const point = edgeSpawnPos(
+      p.position.x,
+      p.position.z,
+      p.velocity?.x,
+      p.velocity?.z,
+      area,
+      players,
+    );
+    if (point) spawnEnemy(scene, point.x, point.z, type, hp, speed, false, damage);
   }
 }
 
-// --- DEBUG ---
-/**
- * Return the current spawner debug info for the ?debug console.
- *
- * @returns {{ gameTime: number; minAlive: number; alive: number }} spawner state snapshot
- */
-export function getSpawnerDebugInfo(): { gameTime: number; minAlive: number; alive: number } {
-  const wave = getWave(Math.min(gameTime, STAGE_END - 1));
-  return { gameTime, minAlive: wave.minAlive, alive: world.count('isEnemy') };
+const MAX_POOL = [EnemyType.VIRUS, EnemyType.GLITCH, EnemyType.VIRUS, EnemyType.FIREWALL];
+
+function spawnElites(
+  scene: Scene,
+  anchor: Point,
+  area: Area,
+  type: EnemyType,
+  count: number,
+  hp: number,
+  speed: number,
+  damage: number,
+) {
+  const n = Math.min(count, formationRoom());
+  let spawned = false;
+  for (let i = 0; i < n; i++) {
+    const p = edgeSpawnPos(anchor.x, anchor.z, 0, 0, area, players);
+    if (!p) continue;
+    spawnEnemy(scene, p.x, p.z, type, hp, speed, false, damage);
+    spawned = true;
+  }
+  return spawned;
 }
 
-/** Debug (?debug console): jump the wave clock without replaying every
- *  scripted event in one burst. */
-if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debug')) {
+function spawnSwarm(
+  scene: Scene,
+  anchor: Point,
+  area: Area,
+  s: Pick<SwarmEvent, 'kind' | 'type' | 'hpMult' | 'speedMult'>,
+  count: number,
+  hp: number,
+  damage: number,
+) {
+  const n = Math.min(count, formationRoom());
+  if (n <= 0) return;
+  const { rx, rz, limitX, limitZ } = area;
+  const ring = s.kind === 'ring';
+  if (ring) announce('THE HORDE CLOSES IN');
+  // Slide a line as a whole along its wall. If that wall is too close, use
+  // the opposite side. Only obstructed slots fall back to the surrounding arc.
+  const centerX = Math.max(-limitX + rx, Math.min(limitX - rx, anchor.x));
+  const offset = !ring && Math.random() < 0.5 ? -rz : rz;
+  const z = anchor.z + (Math.abs(anchor.z + offset) <= limitZ ? offset : -offset);
+  for (let i = 0; i < n; i++) {
+    const x = centerX + (n === 1 ? 0 : ((2 * i) / (n - 1) - 1) * rx);
+    const p =
+      !ring && clear(x, z, area, players)
+        ? { x, z }
+        : ringPoint(anchor.x, anchor.z, (i / n) * Math.PI * 2, area, players);
+    if (p) spawnEnemy(scene, p.x, p.z, s.type, hp * s.hpMult, s.speedMult, false, damage);
+  }
+}
+
+export function getSpawnerDebugInfo() {
+  return { gameTime, minAlive, alive: arenaCount() };
+}
+
+if (DEBUG) {
   (window as unknown as { __spawner: object }).__spawner = {
     info: getSpawnerDebugInfo,
-    setTime: (t: number) => {
-      gameTime = t;
-      while (swarmIdx < STAGE_1_SWARMS.length && STAGE_1_SWARMS[swarmIdx].at < t) swarmIdx++;
-      while (eliteIdx < STAGE_1_ELITES.length && STAGE_1_ELITES[eliteIdx].at < t) eliteIdx++;
-    },
+    setTime: resumeTimeline,
   };
 }

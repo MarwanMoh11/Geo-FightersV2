@@ -17,6 +17,7 @@
 // torn down wholesale on dive exit.
 
 import * as THREE from 'three';
+import { assembly } from '../../core/DiveScenes';
 
 const TURRET_RANGE = 19;
 const TURRET_CHARGE = 1.3;
@@ -65,12 +66,33 @@ export interface Hazards {
   turrets: Turret[];
   pools: Pool[];
   shots: Shot[];
+  mount: THREE.BufferGeometry;
+  gun: THREE.BufferGeometry;
+  charge: THREE.RingGeometry;
   shotGeo: THREE.SphereGeometry;
   shotMat: THREE.MeshBasicMaterial;
 }
 
 export function createHazards(): Hazards {
+  // All turrets in this dive share one mount and one swivelling gun model.
+  const red = 0xff3457;
+  const mount = assembly(red);
+  mount.drum(0, 0.29, 0, 1.12, 0.58, 0x4e334b, 1.02);
+  mount.drum(0, 0.6, 0, 0.99, 0.1, red);
+  mount.drum(0, 0.68, 0, 0.89, 0.12, 0x211932);
+  const gun = assembly(red);
+  gun.drum(0, 1, 0, 0.71, 0.55, 0xa43b53, 0.58);
+  gun.drum(0, 1.3, 0, 0.47, 0.09, 0x39122e);
+  gun.drum(0, 1.37, 0, 0.27, 0.11, 0xffefde);
+  for (const x of [-0.39, 0.39]) {
+    gun.box(x, 1, 0.76, 0.33, 0.33, 1.33, 0xc66375);
+    gun.box(x, 1, 1.38, 0.41, 0.39, 0.32, red);
+    gun.box(x, 1.19, 0.58, 0.15, 0.1, 0.53, 0xffc6bf);
+  }
   return {
+    mount: mount.bake(),
+    gun: gun.bake(),
+    charge: new THREE.RingGeometry(1.3, 1.52, 40),
     turrets: [],
     pools: [],
     shots: [],
@@ -92,6 +114,7 @@ function glow(color: number, opacity: number, side: THREE.Side = THREE.FrontSide
     opacity,
     side,
     depthWrite: false,
+    forceSinglePass: true,
     blending: THREE.AdditiveBlending,
   });
 }
@@ -112,25 +135,19 @@ export function addTurret(
   const group = new THREE.Group();
   group.position.set(x, 0, z);
 
-  const baseMat = glow(0xff5a6e, 0.5);
-  const headMat = glow(0xff8fa3, 0.9);
-  const ringMat = glow(0xffffff, 0.0, THREE.DoubleSide);
-  mats.push(baseMat, headMat, ringMat);
+  const hull = new THREE.MeshBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    toneMapped: false,
+  });
+  const ringMat = glow(0xff315e, 0, THREE.DoubleSide);
+  mats.push(hull, ringMat);
 
-  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 1.15, 0.9, 8), baseMat);
-  base.position.y = 0.45;
-  group.add(base);
-
-  const head = new THREE.Group();
-  const body = new THREE.Mesh(new THREE.OctahedronGeometry(0.7, 0), headMat);
-  body.position.y = 1.5;
-  const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.22, 1.5), headMat);
-  barrel.position.set(0, 1.5, 0.85);
-  head.add(body, barrel);
-  group.add(head);
-
-  // Charge telegraph: a ground ring that fades in as the shot spools up.
-  const ring = new THREE.Mesh(new THREE.RingGeometry(1.3, 1.7, 32), ringMat);
+  const base = new THREE.Mesh(h.mount, hull);
+  const head = new THREE.Mesh(h.gun, hull);
+  // The core and both barrels rotate toward the player as a single draw.
+  group.add(base, head);
+  const ring = new THREE.Mesh(h.charge, ringMat);
   ring.rotation.x = -Math.PI / 2;
   ring.position.y = 0.06;
   ring.renderOrder = 6;
@@ -167,7 +184,7 @@ export function addPool(
 ): Pool {
   const mats: THREE.Material[] = [];
   const mat = glow(0xff3d55, 0.2, THREE.DoubleSide);
-  const edge = glow(0xff8fa3, 0.5, THREE.DoubleSide);
+  const edge = glow(0xff6e88, 0.84, THREE.DoubleSide);
   mats.push(mat, edge);
 
   const mesh = new THREE.Mesh(new THREE.CircleGeometry(radius, 32), mat);
@@ -176,8 +193,9 @@ export function addPool(
   mesh.renderOrder = 4;
 
   const rim = new THREE.Mesh(new THREE.RingGeometry(radius - 0.18, radius, 32), edge);
-  rim.rotation.x = -Math.PI / 2;
-  rim.position.y = 0.01;
+  // The child inherits the ground disc rotation. A second -90° turn made
+  // the warning border vertical and hid half of it below the floor.
+  rim.position.z = 0.01;
   rim.renderOrder = 5;
   mesh.add(rim);
 
@@ -220,7 +238,7 @@ export function tickHazards(
       for (const m of t.mats) (m as THREE.MeshBasicMaterial).opacity *= 0.88;
       if (t.deathTimer <= 0) {
         scene.remove(t.group);
-        disposeGroup(t.group, t.mats);
+        for (const material of t.mats) material.dispose();
         h.turrets.splice(i, 1);
       }
       continue;
@@ -284,7 +302,7 @@ export function tickHazards(
       out.dot += POOL_DPS * dt;
     }
     const m = p.mesh.material as THREE.MeshBasicMaterial;
-    m.opacity = 0.14 + 0.1 * Math.sin(time * 2.4 + p.x);
+    m.opacity = 0.24 + 0.065 * Math.sin(time * 2.4 + p.x);
   }
 
   return out;
@@ -299,6 +317,7 @@ function fireShot(
   dirZ: number,
 ): void {
   const mesh = new THREE.Mesh(h.shotGeo, h.shotMat);
+  mesh.renderOrder = 11;
   mesh.position.set(x, 0.65, z);
   scene.add(mesh);
   h.shots.push({
@@ -355,7 +374,7 @@ function disposeGroup(group: THREE.Object3D, mats: THREE.Material[]): void {
 export function disposeHazards(scene: THREE.Scene, h: Hazards): void {
   for (const t of h.turrets) {
     scene.remove(t.group);
-    disposeGroup(t.group, t.mats);
+    for (const material of t.mats) material.dispose();
   }
   for (const p of h.pools) {
     scene.remove(p.mesh);
@@ -365,6 +384,9 @@ export function disposeHazards(scene: THREE.Scene, h: Hazards): void {
   h.turrets = [];
   h.pools = [];
   h.shots = [];
+  h.mount.dispose();
+  h.gun.dispose();
+  h.charge.dispose();
   h.shotGeo.dispose();
   h.shotMat.dispose();
 }

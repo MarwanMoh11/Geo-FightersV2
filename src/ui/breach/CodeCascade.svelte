@@ -2,7 +2,7 @@
   // CODE CASCADE — cipher memory: watch the glyph sequence flash across the
   // keypad, then replay it by tapping. Rounds grow longer; high security
   // SHUFFLES the keypad between rounds so you memorize glyphs, not spots.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
 
   interface Props {
     sec: number;
@@ -16,19 +16,22 @@
     flash: (msg: string) => void;
     penalty: (seconds: number) => void;
   }
-  let {
-    sec,
-    overclock,
-    mercy,
-    running,
-    shuffle,
-    coach = false,
-    win,
-    flash,
-    penalty,
-  }: Props = $props();
+  let { running, coach = false, win, flash, penalty, ...rules }: Props = $props();
+  // Each breach mounts a fresh game. Keep its rules fixed as the shell changes phase.
+  const { sec, overclock, mercy, shuffle } = untrack(() => ({ ...rules }));
 
   const GLYPHS = ['◆', '▲', '●', '★', '✚', '☰', '⚡', '◼', '☾'];
+  const glyphNames = [
+    'Diamond',
+    'Triangle',
+    'Circle',
+    'Star',
+    'Plus',
+    'Bars',
+    'Bolt',
+    'Square',
+    'Moon',
+  ];
   const rounds = 2 + (sec >= 2 ? 1 : 0) + (overclock ? 1 : 0);
   // Scrambling the keypad destroys the spatial-motor memory players lean on to
   // recall a sequence, so it roughly doubles the difficulty of the same
@@ -101,6 +104,15 @@
     );
   }
 
+  function lockPads() {
+    // Keep Tab inside the breach when the active key becomes disabled.
+    const active = document.activeElement;
+    if (active?.matches('.cc-pads .pad')) {
+      active.closest<HTMLElement>('[role="dialog"]')?.focus({ preventScroll: true });
+    }
+    mode = 'gap';
+  }
+
   function tapPad(glyph: string): void {
     if (!running || done || mode !== 'input') return;
     if (glyph === sequence[inputIdx]) {
@@ -114,7 +126,7 @@
           win();
           return;
         }
-        mode = 'gap';
+        lockPads();
         flash(`CIPHER ${round}/${rounds} DECODED`);
         later(startRound, 750);
       }
@@ -128,7 +140,7 @@
       }
       penalty(2);
       flash('CHECKSUM FAIL — REPLAYING');
-      mode = 'gap';
+      lockPads();
       later(playback, 650);
     }
   }
@@ -153,17 +165,17 @@
 </script>
 
 <div class="cc-wrap">
-  <div class="cc-status">
+  <div class="cc-status" role="status">
     {#if mode === 'show'}
-      <span class="watching">▶ MEMORIZE THE SEQUENCE</span>
+      <span class="watching">Watch the sequence</span>
     {:else if mode === 'input'}
-      <span class="typing">⌨ ENTER {sequence.length - inputIdx} MORE</span>
+      <span class="typing">Enter {sequence.length - inputIdx} more</span>
     {:else}
-      <span class="idle">CIPHER {Math.min(round + 1, rounds)}/{rounds}</span>
+      <span class="idle">Cipher {Math.min(round + 1, rounds)}/{rounds}</span>
     {/if}
   </div>
 
-  <div class="cc-seq">
+  <div class="cc-seq" aria-live="polite">
     {#each sequence as g, i (i)}
       <span
         class="seq-dot"
@@ -183,8 +195,9 @@
         class:good={padFlash?.glyph === g && padFlash.kind === 'good'}
         class:bad={padFlash?.glyph === g && padFlash.kind === 'bad'}
         class:coach-next={nextGlyph === g}
-        disabled={mode !== 'input'}
-        onpointerdown={() => tapPad(g)}>{g}</button
+        aria-label={glyphNames[GLYPHS.indexOf(g)]}
+        disabled={mode !== 'input' || !running}
+        onclick={() => tapPad(g)}>{g}</button
       >
     {/each}
   </div>

@@ -1,4 +1,10 @@
+<script module lang="ts">
+  const dialogs: HTMLElement[] = [];
+</script>
+
 <script lang="ts">
+  import { uiState } from '../core/UIState.svelte';
+  import { isMotionReduced } from '../core/SettingsManager';
   /**
    * The one overlay shell every menu shares.
    *
@@ -73,6 +79,8 @@
     return () => mq.removeEventListener('change', sync);
   });
 
+  const motionTime = (ms: number) => (isMotionReduced() ? 0 : ms);
+
   function close() {
     if (!dismissible) return;
     playMenuClick();
@@ -91,12 +99,40 @@
   $effect(() => {
     if (!open || !panelEl) return;
     const previous = document.activeElement as HTMLElement | null;
-    panelEl.focus({ preventScroll: true });
-    return () => previous?.focus?.({ preventScroll: true });
+    const panel = panelEl;
+    dialogs.push(panel);
+    panel.focus({ preventScroll: true });
+    // A dynamic action can remove the focused control (e.g. Retry while
+    // fetching scores). Escape and Tab still belong to the top dialog.
+    function lostFocus(e: KeyboardEvent) {
+      if (
+        dialogs.at(-1) !== panel ||
+        document.activeElement !== document.body ||
+        e.defaultPrevented
+      )
+        return;
+      if (e.key !== 'Tab' && e.key !== 'Escape') return;
+      panel.focus({ preventScroll: true });
+      onKeydown(e);
+    }
+    window.addEventListener('keydown', lostFocus, true);
+    return () => {
+      window.removeEventListener('keydown', lostFocus, true);
+      const index = dialogs.indexOf(panel);
+      if (index < 0) return;
+      dialogs.splice(index, 1);
+      if (index === dialogs.length) {
+        const fallback = dialogs.at(-1);
+        if (previous?.isConnected && !previous.closest('[inert]'))
+          previous.focus({ preventScroll: true });
+        else fallback?.focus({ preventScroll: true });
+      }
+    };
   });
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && dismissible) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
       e.stopPropagation();
       close();
       return;
@@ -104,12 +140,25 @@
     if (e.key !== 'Tab' || !panelEl) return;
     // Focus trap: Tab must not escape into the game behind the modal.
     const items = Array.from(panelEl.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
-      (el) => el.offsetParent !== null || el === document.activeElement,
+      (el) =>
+        el.tabIndex >= 0 &&
+        !el.closest('[inert]') &&
+        (el.offsetParent !== null || el === document.activeElement),
     );
-    if (items.length === 0) return;
+    if (items.length === 0) {
+      e.preventDefault();
+      panelEl.focus();
+      return;
+    }
     const first = items[0];
     const last = items[items.length - 1];
-    if (e.shiftKey && document.activeElement === first) {
+    if (!e.shiftKey && document.activeElement === panelEl) {
+      e.preventDefault();
+      first.focus();
+    } else if (
+      e.shiftKey &&
+      (document.activeElement === first || document.activeElement === panelEl)
+    ) {
       e.preventDefault();
       last.focus();
     } else if (!e.shiftKey && document.activeElement === last) {
@@ -120,11 +169,15 @@
 </script>
 
 {#if open}
-  <div class="modal-root {extraClass}" class:as-sheet={isSheet} transition:fade={{ duration: 160 }}>
+  <div
+    class="modal-root {extraClass}"
+    class:as-sheet={isSheet}
+    transition:fade={{ duration: motionTime(160) }}
+  >
     <!-- Scrim. Only a real button when it does something, so assistive tech
          isn't told about a control that ignores it. -->
     {#if backdropClose && dismissible}
-      <button class="scrim" aria-label="Close" onclick={close}></button>
+      <button class="scrim" tabindex="-1" aria-label="Close" onclick={close}></button>
     {:else}
       <div class="scrim" aria-hidden="true"></div>
     {/if}
@@ -139,13 +192,15 @@
       tabindex="-1"
       onkeydown={onKeydown}
       in:fly|global={isSheet
-        ? { y: 320, duration: 340, opacity: 1 }
+        ? { y: 320, duration: motionTime(340), opacity: 1 }
         : { y: 0, duration: 0, opacity: 1 }}
-      out:fly|global={isSheet ? { y: 320, duration: 220 } : { y: 0, duration: 0 }}
+      out:fly|global={isSheet ? { y: 320, duration: motionTime(220) } : { y: 0, duration: 0 }}
     >
       <div
         class="panel-inner"
-        in:scale|global={isSheet ? { duration: 0, start: 1 } : { duration: 240, start: 0.94 }}
+        in:scale|global={isSheet
+          ? { duration: 0, start: 1 }
+          : { duration: motionTime(240), start: 0.94 }}
       >
         {#if isSheet}
           <div class="grab" aria-hidden="true"></div>
@@ -155,7 +210,22 @@
           <header class="head">
             <div class="ui-head">
               <div class="ui-head-text">
-                {#if eyebrow}<span class="eyebrow accent">{eyebrow}</span>{/if}
+                {#if eyebrow}
+                  <span class="eyebrow accent"
+                    >{eyebrow}
+                    {#if uiState.isMultiplayer && (uiState.gameState === 'PLAYING' || uiState.gameState === 'PAUSED') && !uiState.breach && !uiState.dive && !uiState.networkRecovery && !uiState.isGameOver}
+                      <span class="guard" class:low={!uiState.launch && uiState.menuShield <= 4}
+                        >{uiState.launch
+                          ? 'Prep ' + uiState.launch.seconds + 's'
+                          : uiState.health.current <= 0
+                            ? 'Down'
+                            : uiState.menuShield
+                              ? 'Shield ' + uiState.menuShield + 's'
+                              : 'Exposed'}</span
+                      >
+                    {/if}
+                  </span>
+                {/if}
                 {#if title}<h2 class="ui-title">{title}</h2>{/if}
                 {#if subtitle}<p class="ui-sub">{subtitle}</p>{/if}
               </div>
@@ -275,6 +345,17 @@
     padding: var(--sp-5) var(--gutter) var(--sp-3);
     border-bottom: 1px solid var(--color-border);
     background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), transparent);
+  }
+  .guard {
+    display: inline-block;
+    margin-inline-start: 0.6em;
+    font: 700 11px/1.2 var(--font-mono);
+    letter-spacing: 0.02em;
+    color: #78f3cc;
+    white-space: nowrap;
+  }
+  .guard.low {
+    color: #ff8ba6;
   }
   .eyebrow.accent {
     color: var(--tone-color);

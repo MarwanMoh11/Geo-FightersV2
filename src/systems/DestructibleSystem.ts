@@ -1,12 +1,13 @@
 import * as THREE from 'three';
-import { world } from '../core/world';
+import { world, type Entity } from '../core/world';
+import { publishInstances } from '../core/instances';
 import { getCurrentLevel, getBlockingObstacles, isPointInObstacle } from '../core/LevelData';
 import { spawnXP } from '../core/factories';
 import { playCollect } from '../core/audio';
 import { uiState } from '../core/UIState.svelte.ts';
 
 const MAX_CRATES = 5;
-const BREAK_CHECK_RANGE = 70;
+const liveCrates: Entity[] = [];
 const BREAK_HIT_RADIUS = 1.3;
 const RESPAWN_INTERVAL = 15.0; // one crate every 15 seconds
 const PICKUP_TYPES = ['medkit', 'magnet', 'bomb'] as const;
@@ -78,16 +79,12 @@ function rebuildMatrices(): void {
     glowMesh.setMatrixAt(count, _mat);
     count++;
   }
-  solidMesh.count = count;
-  glowMesh.count = count;
-  solidMesh.instanceMatrix.needsUpdate = true;
-  glowMesh.instanceMatrix.needsUpdate = true;
-  solidMesh.visible = count > 0;
-  glowMesh.visible = count > 0;
+  publishInstances(solidMesh, count);
+  publishInstances(glowMesh, count);
 }
 
-function breakCrate(crate: any, scene: THREE.Scene): void {
-  const { x, z } = { x: crate.position!.x, z: crate.position!.z };
+function breakCrate(crate: Entity, scene: THREE.Scene): void {
+  const { x, z } = crate.position;
   world.remove(crate);
   dirty = true;
   playCollect(0.8);
@@ -109,9 +106,19 @@ function breakCrate(crate: any, scene: THREE.Scene): void {
  * @param {number} dt - delta time since last frame in seconds
  * @param {THREE.Scene} scene - the Three.js scene for instanced crate meshes
  */
+export function invalidateCrates() {
+  dirty = true;
+}
+
 export function DestructibleSystem(dt: number, scene: THREE.Scene): void {
-  if (!isHostOrSolo()) return;
   if (!solidMesh) initMeshes(scene);
+  if (!isHostOrSolo()) {
+    if (dirty) {
+      dirty = false;
+      rebuildMatrices();
+    }
+    return;
+  }
 
   const player = world.with('isLocalPlayer', 'position').first;
   if (!player) return;
@@ -148,22 +155,23 @@ export function DestructibleSystem(dt: number, scene: THREE.Scene): void {
     }
   }
 
-  // Projectile break check
-  for (const p of world.with('isProjectile', 'position')) {
-    const px = p.position.x;
-    const pz = p.position.z;
-    const dx = px - player.position.x;
-    const dz = pz - player.position.z;
-    if (dx * dx + dz * dz > (BREAK_CHECK_RANGE + 20) * (BREAK_CHECK_RANGE + 20)) continue;
-
-    for (const crate of [...world.with('isDestructible', 'position')]) {
-      const cdx = crate.position.x - px;
-      const cdz = crate.position.z - pz;
-      const hitR = BREAK_HIT_RADIUS * (crate.size ?? 1);
-      if (cdx * cdx + cdz * cdz < hitR * hitR) {
-        breakCrate(crate, scene);
-        break;
+  if (world.count('isDestructible')) {
+    liveCrates.length = 0;
+    for (const crate of world.with('isDestructible')) liveCrates.push(crate);
+    for (const p of world.with('isProjectile')) {
+      if (p.isEnemyProjectile) continue;
+      for (let i = 0; i < liveCrates.length; i++) {
+        const crate = liveCrates[i];
+        const dx = crate.position.x - p.position.x;
+        const dz = crate.position.z - p.position.z;
+        const radius = BREAK_HIT_RADIUS * (crate.size ?? 1);
+        if (dx * dx + dz * dz < radius * radius) {
+          breakCrate(crate, scene);
+          liveCrates.splice(i, 1);
+          break;
+        }
       }
+      if (!liveCrates.length) break;
     }
   }
 
@@ -189,6 +197,7 @@ export function resetDestructibles(): void {
   for (const mesh of [solidMesh, glowMesh]) {
     if (!mesh) continue;
     mesh.parent?.remove(mesh);
+    mesh.dispose();
     mesh.geometry.dispose();
     (mesh.material as THREE.Material).dispose();
   }

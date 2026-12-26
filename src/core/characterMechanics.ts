@@ -1,17 +1,20 @@
-import { world } from './world';
+import { world, type Entity } from './world';
 import * as THREE from 'three';
-import { handleEnemyDeath, spawnBlastFX } from '../systems/CollisionSystem';
+import { spawnBlastFX } from '../systems/combatEffects';
+import { shockBlast } from '../systems/CollisionSystem';
+import { getWeaponStatsAtLevel } from './WeaponRegistry';
 import { createCustomProjectileMesh } from './projectileVisuals';
+
+export interface OverloadContext {
+  player: Entity;
+  scene: THREE.Scene;
+  dt: number;
+  authority: boolean;
+}
 
 const _dirVec = new THREE.Vector3();
 
-export function cypherRebootSurgeActivate({
-  player,
-}: {
-  player: any;
-  scene: THREE.Scene;
-  dt: number;
-}) {
+export function cypherRebootSurgeActivate({ player }: OverloadContext) {
   for (const w of world.with('isWeapon', 'ownerId')) {
     if (w.ownerId === player.id && w.weapon) {
       w.weapon.cooldownTimer = 0;
@@ -19,75 +22,33 @@ export function cypherRebootSurgeActivate({
   }
 }
 
-export function cypherRebootSurgeTick(_ctx: { player: any; scene: THREE.Scene; dt: number }) {
-  // gate lives in WeaponSystem
+export function titanAftershockActivate({ player }: OverloadContext) {
+  player.aftershockTimer = 0;
 }
 
-let titanAftershockTimer = 0;
-
-export function titanAftershockActivate(_ctx: { player: any; scene: THREE.Scene; dt: number }) {
-  titanAftershockTimer = 0;
+export function titanAftershockTick({ player, scene, dt, authority }: OverloadContext) {
+  player.aftershockTimer = (player.aftershockTimer ?? 0) + dt;
+  if (player.aftershockTimer < 0.5) return;
+  player.aftershockTimer -= 0.5;
+  spawnBlastFX(player.position, 5, 0xff8844);
+  if (authority) shockBlast(player, scene, 5, 30, 0.2, 4);
 }
 
-export function titanAftershockTick({
-  player,
-  scene,
-  dt,
-}: {
-  player: any;
-  scene: THREE.Scene;
-  dt: number;
-}) {
-  titanAftershockTimer += dt;
-  if (titanAftershockTimer < 0.5) return;
-  titanAftershockTimer = 0;
-
-  spawnBlastFX(player.position, 5, scene, 0xff8844);
-
-  const enemies = Array.from(world.with('isEnemy', 'position', 'health'));
-  for (const enemy of enemies) {
-    if (!enemy.health || enemy.health.current <= 0) continue;
-    const dx = enemy.position.x - player.position.x;
-    const dz = enemy.position.z - player.position.z;
-    const distSq = dx * dx + dz * dz;
-    if (distSq > 25 || distSq < 0.01) continue;
-    enemy.health.current -= 30;
-    enemy.hitFlashTimer = 0.15;
-    const inv = 1 / Math.sqrt(distSq);
-    if (enemy.velocity) {
-      enemy.velocity.x += dx * inv * 4;
-      enemy.velocity.z += dz * inv * 4;
-    }
-    if (enemy.health.current <= 0) {
-      handleEnemyDeath(enemy, scene);
-    }
-  }
-}
-
-export function fluxChaosEchoActivate({
-  player,
-  scene,
-}: {
-  player: any;
-  scene: THREE.Scene;
-  dt: number;
-}) {
-  const wpns = Array.from(world.with('isWeapon', 'ownerId'));
-  let weaponDamage = 25;
-  for (const w of wpns) {
-    if (w.ownerId === player.id && w.weapon) {
-      weaponDamage = w.weapon.damage;
-      break;
-    }
-  }
+export function fluxChaosEchoActivate({ player, scene }: OverloadContext) {
+  const first = player.weaponSlots?.[0];
+  const weaponDamage = first
+    ? (getWeaponStatsAtLevel(first.weaponId, first.level)?.damage ?? 25)
+    : 25;
+  const rotation = player.aimTarget
+    ? Math.atan2(player.aimTarget.z - player.position.z, player.aimTarget.x - player.position.x)
+    : 0;
   const echoDamage = Math.round(weaponDamage * 0.5);
 
   for (let i = 0; i < 3; i++) {
-    const angle = (i / 3) * Math.PI * 2 + Math.random() * 0.4;
+    const angle = (i / 3) * Math.PI * 2 + rotation;
     const dir = new THREE.Vector3(Math.cos(angle), 0, Math.sin(angle));
-    const speed = 12 + Math.random() * 6;
+    const speed = 15;
     const mesh = createCustomProjectileMesh('flux_echo', 0xff3377, 0.2, 1.0, dir);
-    mesh.position.copy(player.position);
     _dirVec.copy(dir).multiplyScalar(0.6).add(player.position);
     mesh.position.copy(_dirVec);
     mesh.castShadow = false;
@@ -113,8 +74,4 @@ export function fluxChaosEchoActivate({
       },
     });
   }
-}
-
-export function fluxChaosEchoTick(_ctx: { player: any; scene: THREE.Scene; dt: number }) {
-  // no continuous effect
 }

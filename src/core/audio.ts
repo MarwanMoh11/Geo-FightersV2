@@ -15,13 +15,20 @@
  * a horde dying at once stays punchy instead of clipping into noise.
  */
 
+import { fireSound } from './shotAudio';
+declare global {
+  interface Window {
+    webkitAudioContext?: typeof AudioContext;
+  }
+}
+
 // --- CONTEXT & BUSES ---
 let ctx: AudioContext | null = null;
 
 let masterGainNode: GainNode | null = null;
 let compressor: DynamicsCompressorNode | null = null;
 
-const MUSIC_BUS_GAIN = 1.6;
+const MUSIC_BUS_GAIN = 1.3;
 
 let musicGainNode: GainNode | null = null;
 let musicBus: GainNode | null = null;
@@ -32,6 +39,10 @@ let arpPump: GainNode | null = null;
 let musicVerbSend: GainNode | null = null;
 let delaySend: GainNode | null = null;
 
+let weaponBus: GainNode | null = null;
+let shotMusicTrim: GainNode | null = null;
+let shotFxTrim: GainNode | null = null;
+let unavailable = false;
 let sfxGainNode: GainNode | null = null;
 let sfxBus: GainNode | null = null;
 let sfxVerbSend: GainNode | null = null;
@@ -54,9 +65,18 @@ function makeImpulseResponse(c: AudioContext, seconds: number, decay: number): A
   return buf;
 }
 
-export function getCtx() {
+export function getCtx(retry = false): AudioContext | null {
+  if (typeof window === 'undefined' || (unavailable && !retry)) return null;
   if (!ctx) {
-    ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+    const Context = window.AudioContext || window.webkitAudioContext;
+    try {
+      ctx = new Context({ latencyHint: 'interactive' });
+      unavailable = false;
+    } catch {
+      // A browser can deny audio even when it exposes the constructor.
+      unavailable = true;
+      return null;
+    }
 
     // Mastering chain: everything funnels through a gentle glue compressor so
     // stacked SFX get denser, not louder/clipped.
@@ -90,7 +110,7 @@ export function getCtx() {
     softClip.connect(ctx.destination);
 
     masterGainNode = ctx.createGain();
-    masterGainNode.gain.value = masterVolume;
+    masterGainNode.gain.value = audibleGain();
     masterGainNode.connect(compressor);
 
     // --- Music side ---
@@ -119,7 +139,9 @@ export function getCtx() {
     // loudness instead of whisper-quiet.
     musicBus = ctx.createGain();
     musicBus.gain.value = MUSIC_BUS_GAIN;
-    musicBus.connect(duckFilter);
+    shotMusicTrim = ctx.createGain();
+    musicBus.connect(shotMusicTrim);
+    shotMusicTrim.connect(duckFilter);
 
     // Ceremony bus: the chest-fanfare's own channel. It bypasses musicBus so
     // the main soundtrack can be ducked underneath it, but still sits behind
@@ -185,7 +207,23 @@ export function getCtx() {
 
     sfxBus = ctx.createGain();
     sfxBus.gain.value = 1.5;
-    sfxBus.connect(sfxGainNode);
+    shotFxTrim = ctx.createGain();
+    sfxBus.connect(shotFxTrim);
+    shotFxTrim.connect(sfxGainNode);
+
+    // A dedicated, zero-lookahead ceiling absorbs rapid volleys before
+    // the master compressor. The shaper's small-signal slope is one.
+    weaponBus = ctx.createGain();
+    weaponBus.gain.value = 1.65;
+    const limiter = ctx.createWaveShaper();
+    const bound = new Float32Array(2049);
+    for (let i = 0; i < bound.length; i++) {
+      const x = i / 1024 - 1;
+      bound[i] = 0.38 * Math.tanh(x / 0.38);
+    }
+    limiter.curve = bound;
+    weaponBus.connect(limiter);
+    limiter.connect(sfxGainNode);
 
     // Short "room" reverb — gives pickups/impacts a little space.
     const sfxVerb = ctx.createConvolver();
@@ -202,29 +240,28 @@ export function getCtx() {
 }
 
 // --- VOLUME CONTROL ---
-// While the tab is hidden (or a portal ad is playing) the master gain is held
-// at 0; the user's chosen volume is kept in masterVolume and restored after.
+// An SDK ad, background tab and portal-wide mute can overlap. Each source
+// can only lift its own mute, including before the first AudioContext exists.
 let backgroundMuted = false;
-// Portal-level mute (CrazyGames SDK settings.muteAudio). Required to take
-// priority over every in-game audio control: while set, nothing may restore
-// the master gain — not the settings slider, not a background unmute.
 let portalMuted = false;
-
-export function setPortalMute(muted: boolean): void {
-  portalMuted = muted;
-  if (masterGainNode && ctx) {
-    masterGainNode.gain.setValueAtTime(
-      muted || backgroundMuted ? 0 : masterVolume,
-      ctx.currentTime,
-    );
-  }
+let adMuted = false;
+function audibleGain() {
+  return backgroundMuted || portalMuted || adMuted ? 0 : masterVolume;
 }
-
-export function setMasterGain(value: number): void {
+function syncMasterGain() {
+  if (masterGainNode && ctx) masterGainNode.gain.setValueAtTime(audibleGain(), ctx.currentTime);
+}
+export function setPortalMute(muted: boolean) {
+  portalMuted = muted;
+  syncMasterGain();
+}
+export function setAdMute(muted: boolean) {
+  adMuted = muted;
+  syncMasterGain();
+}
+export function setMasterGain(value: number) {
   masterVolume = Math.max(0, Math.min(1, value));
-  if (masterGainNode && !backgroundMuted && !portalMuted) {
-    masterGainNode.gain.setValueAtTime(masterVolume, ctx?.currentTime || 0);
-  }
+  syncMasterGain();
 }
 
 export function muteForBackground(): void {
@@ -235,18 +272,16 @@ export function muteForBackground(): void {
   // Fully suspend the context: a muted-but-running AudioContext keeps the OS
   // audio hardware thread alive, which costs real battery in the background.
   if (ctx && ctx.state === 'running') {
-    void ctx.suspend();
+    void ctx.suspend().catch(() => {});
   }
 }
 
 export function unmuteFromBackground(): void {
   backgroundMuted = false;
-  if (ctx && ctx.state === 'suspended') {
-    void ctx.resume();
+  if (ctx && ctx.state !== 'running') {
+    void resumeAudioContext();
   }
-  if (masterGainNode && ctx && !portalMuted) {
-    masterGainNode.gain.setValueAtTime(masterVolume, ctx.currentTime);
-  }
+  syncMasterGain();
 }
 
 export function setMusicGain(value: number): void {
@@ -302,9 +337,8 @@ export function stopMusic(): void {
 export function resumeMusic(): void {
   isMusicStopped = false;
   const c = getCtx();
-  if (c.state === 'suspended') {
-    void c.resume();
-  }
+  if (!c) return;
+  if (c.state !== 'running') void resumeAudioContext();
   if (musicGainNode && ctx && !musicUserMuted) {
     musicGainNode.gain.setTargetAtTime(musicVolume, ctx.currentTime, 0.1);
   }
@@ -312,6 +346,7 @@ export function resumeMusic(): void {
 
 export function resumeAudioContext(): Promise<void> {
   const c = getCtx();
+  if (!c) return Promise.resolve();
   // iOS Safari: after a call/Siri/backgrounding the context sits in the
   // WebKit-only 'interrupted' state (not 'suspended'), and resume()'s promise
   // can hang FOREVER on older versions. resume() must still be called inside
@@ -635,7 +670,7 @@ export function startMusic() {
   if (isMusicPlaying) return;
   const c = getCtx();
   if (!c || !musicBus) return;
-  if (c.state === 'suspended') void c.resume();
+  if (c.state !== 'running') void resumeAudioContext();
 
   isMusicPlaying = true;
   isMusicStopped = false;
@@ -829,15 +864,20 @@ function playKick(t: number, vol: number): void {
   click.stop(t + 0.03);
 }
 
+let noise: AudioBuffer | undefined;
+let offsetCount = 0;
 function noiseBurst(t: number, dur: number): AudioBufferSourceNode {
   const c = ctx!;
-  const len = Math.max(1, Math.floor(c.sampleRate * dur));
-  const buf = c.createBuffer(1, len, c.sampleRate);
-  const data = buf.getChannelData(0);
-  for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+  // Select a different slice of one reusable noise floor. Dense clusters
+  // previously generated and allocated thousands of samples per impact.
+  if (!noise || noise.duration < dur) {
+    noise = c.createBuffer(1, Math.ceil(c.sampleRate * Math.max(1, dur + 0.25)), c.sampleRate);
+    const data = noise.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  }
   const src = c.createBufferSource();
-  src.buffer = buf;
-  src.start(t);
+  src.buffer = noise;
+  src.start(t, ((offsetCount++ * 0.381966) % 1) * (noise.duration - dur), dur);
   return src;
 }
 
@@ -1047,48 +1087,83 @@ function gate(key: string, minInterval: number): number {
 const vary = (freq: number, cents = 60) =>
   freq * Math.pow(2, ((Math.random() * 2 - 1) * cents) / 1200);
 
-/** Soft "piu" — heard 5×/sec for 10 minutes, so it must stay gentle. */
-export function playShoot() {
+/** Keep a little room around a shot without changing the user's sliders
+ * or the pause, portal and chest-ceremony envelopes. */
+function makeRoom(trim: GainNode | null, t: number, floor: number) {
+  if (!trim) return;
+  const param = trim.gain;
+  const now = param.value;
+  param.cancelScheduledValues(t);
+  param.setValueAtTime(now, t);
+  param.linearRampToValueAtTime(floor, t + 0.004);
+  param.setTargetAtTime(1, t + 0.035, 0.037);
+}
+
+export function playShoot(id = 'pulse_repeater', evolved = false) {
+  if (!sfxVolume || !audibleGain()) return;
   const c = getCtx();
-  if (!c || !sfxBus) return;
-  const v = gate('shoot', 0.04);
-  if (v === 0) return;
+  if (!c || !weaponBus) return;
+  const v = gate('shoot', 0.052);
+  if (!v) return;
   const t = c.currentTime;
-  const f = vary(1250, 80);
+  const amount = Math.min(1, sfxVolume * 1.5);
+  makeRoom(shotMusicTrim, t, 1 - 0.27 * amount);
+  makeRoom(shotFxTrim, t, 1 - 0.2 * amount);
+  fireSound(c, weaponBus, id, evolved, 0.58 + 0.42 * v);
+}
 
-  const osc = c.createOscillator();
-  osc.type = 'triangle';
-  osc.frequency.setValueAtTime(f, t);
-  osc.frequency.exponentialRampToValueAtTime(f * 0.3, t + 0.07);
-  const lp = c.createBiquadFilter();
-  lp.type = 'lowpass';
-  lp.frequency.value = 3800;
-  const gain = c.createGain();
-  gain.gain.setValueAtTime(0.05 * v, t);
-  gain.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
-  osc.connect(lp);
-  lp.connect(gain);
-  gain.connect(sfxBus);
-  osc.start(t);
-  osc.stop(t + 0.09);
+/** Give hits a short, dry contact sound. Kills take priority over hits
+ * and share one rate gate across the entire horde. */
+let nextHit = 0,
+  nextKill = 0;
+export function playContact(kill = false) {
+  const c = getCtx();
+  if (!c || !sfxBus || !sfxVolume || !audibleGain()) return;
+  const t = c.currentTime;
+  if (t < (kill ? nextKill : nextHit)) return;
+  nextHit = t + (kill ? 0.12 : 0.09);
+  nextKill = t + (kill ? 0.1 : 0.026);
+  const body = c.createOscillator(),
+    env = c.createGain();
+  body.type = 'triangle';
+  body.frequency.setValueAtTime(kill ? 520 : 780, t);
+  body.frequency.exponentialRampToValueAtTime(kill ? 120 : 250, t + 0.035);
+  env.gain.setValueAtTime(0, t);
+  env.gain.linearRampToValueAtTime(kill ? 0.065 : 0.038, t + 0.0015);
+  env.gain.exponentialRampToValueAtTime(0.0001, t + 0.052);
+  body.connect(env);
+  env.connect(sfxBus);
+  body.start(t);
+  body.stop(t + 0.058);
+}
 
-  const sub = c.createOscillator();
-  sub.frequency.setValueAtTime(f * 0.22, t);
-  sub.frequency.exponentialRampToValueAtTime(f * 0.14, t + 0.05);
-  const subGain = c.createGain();
-  subGain.gain.setValueAtTime(0.03 * v, t);
-  subGain.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
-  sub.connect(subGain);
-  subGain.connect(sfxBus);
-  sub.start(t);
-  sub.stop(t + 0.07);
+/** A squad ping is positioned relative to the receiving pilot. Downed
+ * teammates use a longer, falling sweep so it also reads in mono. */
+export function playSquadPing(down: boolean, offset: number) {
+  const c = getCtx();
+  if (!c || !sfxBus || !sfxVolume || !audibleGain() || !gate('ping', 0.16)) return;
+  const t = c.currentTime;
+  const source = c.createOscillator(),
+    env = c.createGain(),
+    pan = c.createStereoPanner();
+  pan.pan.value = Math.max(-0.78, Math.min(0.78, offset / 13));
+  source.frequency.setValueAtTime(down ? 820 : 515, t);
+  source.frequency.exponentialRampToValueAtTime(down ? 295 : 1130, t + (down ? 0.28 : 0.14));
+  env.gain.setValueAtTime(0, t);
+  env.gain.linearRampToValueAtTime(0.091, t + 0.01);
+  env.gain.exponentialRampToValueAtTime(0.0002, t + (down ? 0.45 : 0.26));
+  source.connect(env);
+  env.connect(pan);
+  pan.connect(sfxBus);
+  source.start(t);
+  source.stop(t + 0.46);
 }
 
 /** Layered boom: sub thump + filtered rumble + crackle. */
 export function playExplosion() {
   const c = getCtx();
   if (!c || !sfxBus || !sfxVerbSend) return;
-  const v = gate('explosion', 0.055);
+  const v = gate('explosion', 0.09);
   if (v === 0) return;
   const t = c.currentTime;
 
@@ -1096,7 +1171,7 @@ export function playExplosion() {
   sub.frequency.setValueAtTime(vary(130, 100), t);
   sub.frequency.exponentialRampToValueAtTime(38, t + 0.25);
   const subGain = c.createGain();
-  subGain.gain.setValueAtTime(0.3 * v, t);
+  subGain.gain.setValueAtTime(0.206 * v, t);
   subGain.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
   sub.connect(subGain);
   subGain.connect(sfxBus);
@@ -1109,7 +1184,7 @@ export function playExplosion() {
   lp.frequency.setValueAtTime(1600, t);
   lp.frequency.exponentialRampToValueAtTime(200, t + 0.28);
   const rumbleGain = c.createGain();
-  rumbleGain.gain.setValueAtTime(0.15 * v, t);
+  rumbleGain.gain.setValueAtTime(0.12 * v, t);
   rumbleGain.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
   rumble.connect(lp);
   lp.connect(rumbleGain);
@@ -1137,17 +1212,17 @@ const PENTA = [0, 2, 4, 7, 9];
 export function playCollect(pitchMult = 1) {
   const c = getCtx();
   if (!c || !sfxBus || !sfxVerbSend) return;
-  const v = gate('collect', 0.035);
+  const v = gate('collect', 0.055);
   if (v === 0) return;
   const t = c.currentTime;
 
-  const streak = Math.max(0, Math.round((pitchMult - 1) / 0.05));
+  const streak = Math.min(6, Math.max(0, Math.round((pitchMult - 1) / 0.05)));
   const degree = PENTA[streak % PENTA.length] + 12 * Math.floor(streak / PENTA.length);
-  const f = 880 * Math.pow(2, degree / 12);
+  const f = 740 * Math.pow(2, degree / 12);
 
   const gain = c.createGain();
   gain.gain.setValueAtTime(0, t);
-  gain.gain.linearRampToValueAtTime(0.07 * v, t + 0.003);
+  gain.gain.linearRampToValueAtTime(0.047 * v, t + 0.003);
   gain.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
   gain.connect(sfxBus);
   const send = c.createGain();
@@ -1208,10 +1283,10 @@ export function playHurt() {
 }
 
 /** Shimmering chime run used by short fanfares. */
-function chimeRun(notes: number[], spacing: number, vol: number, verb = 0.3): void {
+function chimeRun(notes: number[], spacing: number, vol: number, verb = 0.3, delay = 0): void {
   const c = getCtx();
   if (!c || !sfxBus || !sfxVerbSend) return;
-  const t0 = c.currentTime;
+  const t0 = c.currentTime + delay;
   notes.forEach((midi, i) => {
     const t = t0 + i * spacing;
     const gain = c.createGain();
@@ -1262,7 +1337,7 @@ export function playChestOpen() {
   bp.connect(sweepGain);
   sweepGain.connect(sfxBus);
 
-  setTimeout(() => chimeRun([72, 76, 79, 84], 0.07, 0.08, 0.4), 240);
+  chimeRun([72, 76, 79, 84], 0.07, 0.08, 0.4, 0.24);
 }
 
 /** Upgrade pick: firm, satisfying confirm. */
@@ -1323,7 +1398,7 @@ export function playMenuBuy() {
   if (!c || !sfxBus) return;
   if (gate('buy', 0.15) === 0) return;
   playCreditCollect();
-  setTimeout(() => chimeRun([69, 76], 0.05, 0.06), 70);
+  chimeRun([69, 76], 0.05, 0.06, 0.3, 0.07);
 }
 
 /** Tiny UI tick for menu buttons. */
@@ -1401,7 +1476,7 @@ export function playOverloadTrigger() {
 export function playVictory() {
   if (gate('victory', 1) === 0) return;
   chimeRun([69, 73, 76, 81, 85, 88], 0.11, 0.09, 0.45);
-  setTimeout(() => chimeRun([81, 85, 88], 0.0, 0.07, 0.5), 750);
+  chimeRun([81, 85, 88], 0.0, 0.07, 0.5, 0.75);
 }
 
 // =========================================================================

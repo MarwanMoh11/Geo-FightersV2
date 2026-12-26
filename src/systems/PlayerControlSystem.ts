@@ -3,6 +3,9 @@ import * as THREE from 'three';
 import { uiState } from '../core/UIState.svelte.ts';
 
 const BASE_PLAYER_SPEED = 5.5;
+// A disabled pilot can drift towards a squadmate for a rescue. No buffs,
+// weapons or knockback apply until the host confirms the revive.
+export const DRIFT_SPEED = 3;
 const KNOCKBACK_DECAY = 7.0; // higher = recovers control faster
 
 const _inputVector = new THREE.Vector3();
@@ -49,7 +52,14 @@ export function PlayerControlSystem(dt: number) {
     // the health check a stale isDiving (from a client that dropped mid-dive)
     // would pin that body in place permanently, including after a revive.
     const alive = !entity.health || entity.health.current > 0;
-    if ((entity.isLocalPlayer && uiState.breach) || (entity.isDiving && alive)) {
+    if (!alive) {
+      entity.knockback?.set(0, 0, 0);
+      if (uiState.isMultiplayer && !entity.away) {
+        entity.velocity.set(entity.input.x, 0, entity.input.y).multiplyScalar(DRIFT_SPEED);
+      } else entity.velocity.set(0, 0, 0);
+      continue;
+    }
+    if (entity.away || (entity.isLocalPlayer && uiState.breach) || entity.isDiving) {
       entity.velocity.set(0, 0, 0);
       continue;
     }

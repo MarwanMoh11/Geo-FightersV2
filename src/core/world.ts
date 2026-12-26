@@ -1,7 +1,8 @@
+import type { Threat } from './runHistory';
+import type { DeathMark } from '../systems/weaponFields';
 import * as THREE from 'three';
 import type { PlayerStats } from './PlayerStats';
 import type { ExploitDef } from './ExploitRegistry';
-import type RAPIER from '@dimforge/rapier3d-compat';
 
 let nextId = 0;
 export const generateId = () => ++nextId;
@@ -20,6 +21,11 @@ export interface PassiveSlot {
 export interface ProjectileMods {
   pierce: number;
   explodeRadius: number;
+  burstRadius?: number;
+  returnPierce?: number;
+  returning?: boolean;
+  guideTime?: number;
+  rotorAngle?: number;
   knockback: number;
   hitList: number[];
   spinSpeed?: number;
@@ -29,11 +35,6 @@ export interface ProjectileMods {
   ricochetDamageMult?: number;
   chainLeft?: number;
   chainRange?: number;
-  poolOnKill?: number; // damage per second
-  poolRadius?: number;
-  poolDuration?: number;
-  procEvery?: number; // 0 = off; >0 = proc cadence in seconds
-  procTimer?: number; // runtime accumulator
   critProc?: boolean;
   pierceProcOnProc?: boolean;
 }
@@ -43,11 +44,69 @@ export type Entity = {
 
   // flags
   isPlayer?: boolean;
+  isInvulnerable?: boolean;
+  away?: boolean; // held co-op seat, excluded from combat while offline
+  protocolId?: string;
+  shopRanks?: Record<string, number>;
+  runDamage?: number;
+  runCredits?: number;
+  creditCarry?: number;
+  xpCarry?: number;
+  nextChipHeal?: number;
+  magnetTimer?: number;
+  overcharge?: number;
+  ultimateTime?: number;
+  ultimateEffect?: '' | 'nuke' | 'frenzy' | 'heal' | 'gold';
+  ultimateStarted?: boolean;
+  /** Pending second roll, consumed once by the simulation authority. */
+  ultimateEcho?: boolean;
+  ultimateRequestUntil?: number;
+  aftershockTimer?: number;
+  netAt?: number;
+  tick?: number;
+  isPulse?: boolean;
+  visualOnly?: boolean;
+  hitRadius?: number;
+  confusedBy?: string;
+  prevShotLife?: number;
+  prevShotX?: number;
+  prevShotZ?: number;
+  keysHeld?: number;
+  hasBreached?: boolean;
+  terminalId?: string;
+  breachShield?: number;
+  breachPhase?: 'hack' | 'dive';
+  inOverclock?: boolean;
+  armorTimer?: number;
+  speedTimer?: number;
+  fireTimer?: number;
+  downAnnounced?: boolean;
+  netSeq?: number;
+  netHits?: number[]; // per-tick confirmed damage labels for a guest
+  netPacked?: boolean; // peer supports the GFZ envelope
+  netBase?: number; // last complete world confirmed in this host epoch
+  loadoutKey?: string;
+  spentUpgrades?: number;
+  healthRecharges?: number;
+  bonusUpgrades?: number;
+  rootkitBudget?: number;
+  scavengerEarned?: boolean;
+  lastChest?: number;
+  pendingChest?: { n: number; credits?: number; rarity: 'common' | 'uncommon' | 'rare' | 'epic' };
+  netGrace?: number;
+  correctionAt?: number;
+  barrageTimer?: number;
+  shockwaveTimer?: number;
   isLocalPlayer?: boolean;
   connectionId?: string;
   playerName?: string; // multiplayer display name (remote players)
   character?: string; // chosen character id (used to tint remote avatars)
+  downedBy?: Threat;
   kills?: number; // per-player kill count (co-op scoreboard)
+  combo?: number;
+  bestCombo?: number;
+  chainRemaining?: number;
+  menuShield?: number;
   reviveProgress?: number; // 0-1 while a teammate is reviving this dead player
   ownerConnId?: string; // projectiles: connectionId of the player who fired (kill credit)
   // Wave-scaled contact-damage multiplier (set at spawn, decays the game clock)
@@ -59,9 +118,14 @@ export type Entity = {
   // synced enemies read as an instant shove instead of a filtered 30Hz drift
   fxKickX?: number;
   fxKickZ?: number;
-  // Client-side mirror of a host-simulated entity (e.g. enemy projectiles)
-  _epMirror?: boolean;
+  // Seconds of motion and animation left to predict for a timed mirror.
+  // Zero waits for the next snapshot. Undefined means local lifetime ownership.
+  predictionLeft?: number;
   isEnemy?: boolean;
+  chill?: number;
+  leakMark?: DeathMark;
+  iceMark?: DeathMark;
+  jamMark?: DeathMark;
   isProjectile?: boolean;
   isEnemyProjectile?: boolean;
   isParticle?: boolean;
@@ -69,8 +133,6 @@ export type Entity = {
   isCredit?: boolean;
   creditValue?: number;
   isLashTear?: boolean;
-  isPool?: boolean;
-  dps?: number;
   radius?: number;
   // Breach-dive ICE construct: enemy entity spawned inside the dive sub-scene
   // and cleaned up on teardown (Bug B). True only for dive-local illusions.
@@ -112,15 +174,17 @@ export type Entity = {
     angle: number;
     orbitSpeed: number;
     orbitRadius: number;
+    swarmX?: number;
+    swarmZ?: number;
+    shiftX?: number;
+    shiftZ?: number;
   };
 
   // VS-style inventory
   weaponSlots?: WeaponSlot[];
   passiveSlots?: PassiveSlot[];
   stats?: PlayerStats;
-  // TODO(@grunt): initialize in factories.ts spawnPlayer player literal
   exploitSlots?: (ExploitDef | null)[];
-  overflowAccumulator?: Partial<Record<'cooldown' | 'might' | 'area' | 'amount', number>>;
 
   // data
   position: THREE.Vector3;
@@ -141,6 +205,9 @@ export type Entity = {
   // WEAPON
   weaponId?: string; // Track which weapon definition this entity belongs to
   weapon?: {
+    areaScale?: number;
+    critClock?: number;
+    pierceClock?: number;
     cooldownTimer: number;
     fireRate: number;
     damage: number;
@@ -215,9 +282,6 @@ export type Entity = {
   shockwaveMaxRadius?: number;
   shockwaveDamageDealt?: boolean;
 
-  // Rapier physics body (Phase 2)
-  rigidBody?: RAPIER.RigidBody;
-  collider?: RAPIER.Collider;
   isUpgrading?: boolean;
   /**
    * This player is jacked into a breach dive. Their arena body kneels at the
@@ -243,14 +307,15 @@ function createECS() {
     'isInstancedParticle',
     'isXP',
     'isLashTear',
-    'isPool',
     'isAnomaly',
+    'isOrbital',
     'isWeapon',
     'isChest',
     'isDestructible',
     'isPickup',
     'isPlayer',
     'isLocalPlayer',
+    'isBoss',
     'isBossShockwave',
     'isICE',
     'lifeTimer',
@@ -263,12 +328,6 @@ function createECS() {
   // attached later never lands in its index, and because with() picks the
   // SMALLEST index as its iteration source, an always-empty index silently
   // becomes the source and the query matches nothing.
-  //
-  // `rigidBody` is the trap: bodies are created after the entity exists, so
-  // indexing it made PhysicsSystem's ('rigidBody','position','velocity') query
-  // return zero rows and nothing could move. Leaving it unindexed costs a scan
-  // of `entities` per frame and is the correct trade until add() learns to
-  // reindex on mutation.
 
   const indexes = new Map<keyof Entity, Set<Entity>>();
   for (const key of indexKeys) {
@@ -447,7 +506,7 @@ function createECS() {
       // The cache is safe to share because the object carries no iteration
       // state: `[Symbol.iterator]()` hands out a fresh cursor each time, so
       // nested and concurrent iteration of the same signature still work.
-      const cacheKey = components.length === 1 ? (components[0] as string) : components.join(' ');
+      const cacheKey = components.length === 1 ? (components[0] as string) : components.join('\0');
       let query = queryCache.get(cacheKey);
       if (query === undefined) {
         query = createQuery(components.slice());

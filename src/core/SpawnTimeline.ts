@@ -1,26 +1,9 @@
-/**
- * SpawnTimeline — Vampire Survivors wave data (Phase 1.97 HORDE)
- *
- * Faithful port of VS's documented spawn model
- * (https://vampire-survivors.fandom.com/wiki/Enemies):
- *
- *   • One WAVE per minute. Each wave defines a MINIMUM-ALIVE quota, a spawn
- *     tick interval, and a weighted enemy pool.
- *   • Below quota → the deficit is filled immediately (density is a
- *     guaranteed, escalating variable — the screen is never empty).
- *   • At/above quota → each tick spawns one of each pool type anyway, so the
- *     pressure always trickles upward.
- *   • Scripted SWARMS at fixed timestamps: perfect rings that close on the
- *     player (the VS "flower trap") and line walls that sweep in.
- *   • ELITES on a fixed schedule (chest bearers), minibosses at 5:00/9:00.
- *   • Later waves respawn the same enemies with more HP (wave hpMult), so
- *     player power growth races enemy bulk — the VS tension curve.
- *
- * The stage is authored for the 10-minute run (FinaleBoss owns 10:00);
- * endless mode extends the last wave with its own growth rules.
+/** One minute per wave. Ambient enemies refill a quota, while the scripted
+ * rings, lines and elite packs run on independent clocks. After ten minutes
+ * endless play extends the final wave.
  */
 
-import { EnemyType } from './factories';
+import { EnemyType } from './enemyTypes';
 
 // --- DATA STRUCTURES ---
 
@@ -64,16 +47,7 @@ export interface EliteEvent {
   announce?: string;
 }
 
-// --- STAGE 1: NEON BLOCK SLUMS, 10 MINUTES ---
-
-// THE PIT quota curve, VS-INSANITY+50% tune: peak 510 alive in a 140-unit
-// room where EVERY enemy is on-screen. All minAlive values are the prior
-// VS-INSANITY pass x1.5 (owner request: "increase everything by 50%").
-// hpMult/interval/pool are UNCHANGED — this is a pure count/scale increase,
-// not a toughness or spawn-rate change.
-// VS-style scaling: HP doubles between minute 2→4 and again 5→7 and 7→9.
-// Contact damage and speed scale with HP so the horde hits harder AND faster
-// late-game — standing still at minute 5+ should be lethal without a build.
+// Health, contact damage and movement each have their own progression.
 export const STAGE_1_WAVES: Wave[] = [
   {
     minute: 0,
@@ -213,40 +187,20 @@ export const STAGE_1_WAVES: Wave[] = [
   },
 ];
 
-/**
- * Endless mode: the last wave keeps growing past 10:00, forever.
- *
- * The player's build has a hard ceiling — six weapons, six passives, level 8
- * each, and the STAT_CAPS in PlayerStats — so endless cannot be a race the
- * player eventually wins. It has to be a curve that always, eventually, wins.
- *
- * HP therefore COMPOUNDS rather than adding a flat 0.35/minute. The old linear
- * step was +3.5% of the wave-9 multiplier per minute: a maxed build simply
- * farmed forever and the mode had no ending, just an attention span. At ×1.12
- * per minute the horde is ~1.8× tougher five minutes in, ~3× at ten and ~5.5×
- * at fifteen, so how deep you get is a straight readout of how well your three
- * rootkits and your build synergise.
- *
- * Contact damage rides the same number (factories stamps `wavePower = hpMult`
- * and CollisionSystem multiplies contact damage by it), so the horde hits
- * harder on exactly the same curve.
- */
+/** Bulk and contact damage compound independently from the final wave's
+ * authored values. Movement and density have caps to keep routes navigable. */
 export const ENDLESS_GROWTH = {
   minAlivePerMinute: 60,
   minAliveCap: 950,
   /** Compounding rate: hpMult ×= (1 + this) per minute past 10:00. */
   hpMultPerMinute: 0.12,
-  intervalFloor: 0.2,
+  intervalFloor: 0.1,
   /** Move speed creeps too — capped, so the horde never simply outruns you. */
   speedPerMinute: 0.03,
   speedCap: 1.7,
 };
 
-// --- SCRIPTED SWARMS (every minute at :30, alternating trap shapes) ---
-// Rings are the VS flower trap: a perfect closing circle you must break
-// through. Lines are walls that sweep across the approach lane.
-// Counts x1.5 (owner request). hpMult/speedMult untouched — swarms stay
-// exactly as brittle/fast as before, there are just 50% more bodies in them.
+// Timed rings and lines have their own speeds and fragile bodies.
 export const STAGE_1_SWARMS: SwarmEvent[] = [
   { at: 60, kind: 'ring', type: EnemyType.VIRUS, count: 80, hpMult: 0.5, speedMult: 1.5 },
   { at: 90, kind: 'line', type: EnemyType.GLITCH, count: 65, hpMult: 0.5, speedMult: 1.4 },
@@ -268,8 +222,8 @@ export const STAGE_1_SWARMS: SwarmEvent[] = [
   { at: 570, kind: 'line', type: EnemyType.GLITCH, count: 300, hpMult: 0.5, speedMult: 1.4 },
 ];
 
-// Endless: keep the ring traps coming every 60s after the authored list ends
 export const ENDLESS_SWARM = {
+  first: 630,
   interval: 45,
   base: { kind: 'ring' as const, type: EnemyType.VIRUS, hpMult: 0.5, speedMult: 1.5 },
   count: 200,
@@ -292,7 +246,7 @@ export const STAGE_1_ELITES: EliteEvent[] = [
   { at: 360, type: EnemyType.WARDEN, count: 3 },
   { at: 390, type: EnemyType.ENFORCER, count: 3 },
   { at: 395, type: EnemyType.WEAVER, count: 1 },
-  { at: 420, type: EnemyType.HYDRA, count: 2, announce: 'PROXY HYDRA ONLINE' },
+  { at: 420, type: EnemyType.OVERSEER, count: 1, announce: 'OVERSEER ONLINE' },
   { at: 450, type: EnemyType.COLOSSUS, count: 2 },
   { at: 480, type: EnemyType.WARDEN, count: 3 },
   { at: 485, type: EnemyType.WEAVER, count: 2 },
@@ -300,8 +254,8 @@ export const STAGE_1_ELITES: EliteEvent[] = [
   { at: 540, type: EnemyType.HYDRA, count: 2, announce: 'PROXY HYDRA ONLINE' },
 ];
 
-// Endless: an elite pack every 45s, cycling types
 export const ENDLESS_ELITES = {
+  first: 615,
   interval: 25,
   rotation: [
     EnemyType.ENFORCER,
@@ -309,13 +263,14 @@ export const ENDLESS_ELITES = {
     EnemyType.COLOSSUS,
     EnemyType.HYDRA,
     EnemyType.WEAVER,
+    EnemyType.OVERSEER,
   ],
 };
 
 // --- HELPERS ---
 
 export function getWave(elapsedSeconds: number): Wave {
-  const idx = Math.min(Math.floor(elapsedSeconds / 60), STAGE_1_WAVES.length - 1);
+  const idx = Math.max(0, Math.min(Math.floor(elapsedSeconds / 60), STAGE_1_WAVES.length - 1));
   return STAGE_1_WAVES[idx];
 }
 

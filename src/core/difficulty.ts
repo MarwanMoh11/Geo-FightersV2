@@ -13,17 +13,24 @@ import { world } from './world';
 export function livingPlayerCount(): number {
   let n = 0;
   for (const p of world.with('isPlayer', 'health')) {
-    if (p.health && p.health.current > 0) n++;
+    if (!p.away && p.health && p.health.current > 0) n++;
   }
   return Math.max(1, n);
 }
 
 /** More enemies per wave: +65% spawn budget per extra living player. */
-export function partySpawnMultiplier(): number {
-  return 1 + (livingPlayerCount() - 1) * 0.65;
+export function partySpawnMultiplier(players = livingPlayerCount()): number {
+  return 1 + (Math.max(1, players) - 1) * 0.65;
 }
 
-/** Tankier enemies: +35% HP per extra living player. */
+let currentHpMultiplier = 1;
+/** Keep the total HP of a quota proportional to the guns available. Scaling
+ * HP and density linearly at the same time made four pilots fight 6.05 times
+ * the solo HP pool, with each XP shard going to just one of them. */
+export function refreshPartyDifficulty(): void {
+  const players = livingPlayerCount();
+  currentHpMultiplier = players / partySpawnMultiplier(players);
+}
 export function partyHpMultiplier(): number {
-  return 1 + (livingPlayerCount() - 1) * 0.35;
+  return currentHpMultiplier;
 }

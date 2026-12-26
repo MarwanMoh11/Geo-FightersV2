@@ -50,18 +50,12 @@ export const STAT_CAPS = {
 };
 
 // --- DEFAULT STATS ---
-export function getDefaultStats(): PlayerStats {
-  const up = uiState.permanentUpgrades || {
-    might: 0,
-    maxHealth: 0,
-    armor: 0,
-    moveSpeed: 0,
-    magnet: 0,
-    luck: 0,
-  };
+export function getDefaultStats(ranks = uiState.permanentUpgrades): PlayerStats {
+  // A new seat and an older save can both provide a partial rank table.
+  const { might = 0, armor = 0, maxHealth = 0, moveSpeed = 0, magnet = 0, luck = 0 } = ranks;
   return {
     // Offensive (all start at 1.0 = no bonus)
-    might: 1.0 + up.might * 0.1, // +10% per level
+    might: 1.0 + might * 0.1, // +10% per level
     area: 1.0,
     cooldown: 0.0, // 0% reduction
     projectileSpeed: 1.0,
@@ -69,121 +63,37 @@ export function getDefaultStats(): PlayerStats {
     amount: 0,
 
     // Defensive
-    armor: up.armor * 1, // +1 Armor per level
-    maxHealth: up.maxHealth * 10, // +10 Max Health per level
+    armor: armor * 1, // +1 Armor per level
+    maxHealth: maxHealth * 10, // +10 Max Health per level
     recovery: 0,
 
     // Utility
-    moveSpeed: 1.0 + up.moveSpeed * 0.05, // +5% speed per level
-    magnet: 1.0 + up.magnet * 0.2, // +20% pickup area per level
-    luck: 1.0 + up.luck * 0.1, // +10% luck per level
+    moveSpeed: 1.0 + moveSpeed * 0.05, // +5% speed per level
+    magnet: 1.0 + magnet * 0.2, // +20% pickup area per level
+    luck: 1.0 + luck * 0.1, // +10% luck per level
 
     // Difficulty
     curse: 1.0,
   };
 }
 
-// --- STAT APPLICATION HELPERS ---
-
-// --- STAT CAP OVERFLOW TYPE ---
-type OverflowAcc = Partial<Record<'cooldown' | 'might' | 'area' | 'amount', number>>;
-
-/**
- * Calculate effective cooldown multiplier with hard cap.
- * Excess cooldown (beyond the 0.7 internal cap) converts to a might credit.
- */
-export function getEffectiveCooldown(
-  stats: PlayerStats,
-  overflowAccumulator?: OverflowAcc,
-): number {
-  const acc = overflowAccumulator ?? {};
-  const cooldownBonus = acc.cooldown || 0;
-  const total = stats.cooldown + cooldownBonus;
-  const capped = Math.min(total, 0.7);
-  const over = total - capped;
-  if (over > 0) {
-    acc.might = (acc.might || 0) + over * 0.5;
-  }
-  const mult = 1.0 - capped;
-  return Math.max(STAT_CAPS.MIN_COOLDOWN_MULT, mult);
+/** Apply overflow from the original loadout once. Repeated firing must
+ * never feed uncapped stats back into the next volley. */
+export function getEffectiveCooldown(s: PlayerStats) {
+  const extra = Math.max(0, s.might - STAT_CAPS.MAX_MIGHT) * 0.1;
+  return Math.max(STAT_CAPS.MIN_COOLDOWN_MULT, 1 - s.cooldown - extra);
 }
-
-/**
- * Calculate effective damage with might multiplier.
- * Excess might converts to a cooldown credit.
- */
-export function getEffectiveDamage(
-  baseDamage: number,
-  stats: PlayerStats,
-  overflowAccumulator?: OverflowAcc,
-): number {
-  const acc = overflowAccumulator ?? {};
-  const mightBonus = acc.might || 0;
-  const total = stats.might + mightBonus;
-  const capped = Math.min(total, STAT_CAPS.MAX_MIGHT);
-  const over = total - capped;
-  if (over > 0) {
-    acc.cooldown = (acc.cooldown || 0) + over * 0.1;
-  }
-  return Math.floor(baseDamage * capped);
+export function getEffectiveDamage(base: number, s: PlayerStats) {
+  const extra = Math.max(0, s.cooldown - (1 - STAT_CAPS.MIN_COOLDOWN_MULT)) * 0.5;
+  return base > 0
+    ? Math.max(1, Math.floor(base * Math.min(s.might + extra, STAT_CAPS.MAX_MIGHT)))
+    : 0;
 }
-
-/**
- * Calculate effective area with cap.
- * Excess area converts to an amount credit.
- */
-export function getEffectiveArea(
-  baseArea: number,
-  stats: PlayerStats,
-  overflowAccumulator?: OverflowAcc,
-): number {
-  const acc = overflowAccumulator ?? {};
-  const areaBonus = acc.area || 0;
-  const total = stats.area + areaBonus;
-  const capped = Math.min(total, STAT_CAPS.MAX_AREA);
-  const over = total - capped;
-  if (over > 0) {
-    acc.amount = (acc.amount || 0) + Math.floor(over / 0.5);
-  }
-  return baseArea * capped;
+export function getEffectiveArea(base: number, s: PlayerStats) {
+  const extra = Math.max(0, s.amount - STAT_CAPS.MAX_AMOUNT) * 0.2;
+  return base * Math.min(s.area + extra, STAT_CAPS.MAX_AREA);
 }
-
-/**
- * Calculate effective projectile count.
- * Excess amount converts to an area credit.
- */
-export function getEffectiveAmount(
-  baseCount: number,
-  stats: PlayerStats,
-  overflowAccumulator?: OverflowAcc,
-): number {
-  const acc = overflowAccumulator ?? {};
-  const amtBonus = acc.amount || 0;
-  const total = stats.amount + amtBonus;
-  const capped = Math.min(total, STAT_CAPS.MAX_AMOUNT);
-  const over = total - capped;
-  if (over > 0) {
-    acc.area = (acc.area || 0) + over * 0.2;
-  }
-  return baseCount + capped;
-}
-
-/**
- * Calculate damage after armor reduction.
- */
-export function getDamageAfterArmor(
-  incomingDamage: number,
-  stats: PlayerStats,
-  _overflowAccumulator?: OverflowAcc,
-): number {
-  // TODO(@algo): armor overflow doesn't have a clean target
-  const reduced = incomingDamage - stats.armor;
-  return Math.max(STAT_CAPS.MIN_DAMAGE_AFTER_ARMOR, reduced);
-}
-
-/**
- * Apply curse to enemy stat
- */
-export function applyCurse(baseStat: number, stats: PlayerStats): number {
-  return baseStat * stats.curse;
+export function getEffectiveAmount(base: number, s: PlayerStats) {
+  const extra = Math.floor(Math.max(0, s.area - STAT_CAPS.MAX_AREA) / 0.5);
+  return Math.max(1, Math.round(base + Math.min(s.amount + extra, STAT_CAPS.MAX_AMOUNT)));
 }

@@ -2,7 +2,7 @@
  * PWA glue: registers the service worker and brokers the install prompt so the
  * UI can offer an "Install" button at the right moment.
  */
-import { uiState } from './UIState.svelte.ts';
+import { showToast, uiState } from './UIState.svelte.ts';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -11,6 +11,7 @@ interface BeforeInstallPromptEvent extends Event {
 
 let deferredPrompt: BeforeInstallPromptEvent | null = null;
 let waitingWorker: ServiceWorker | null = null;
+let updateRequested = false;
 
 /** Are we running as an installed/standalone app? */
 export function isStandalone(): boolean {
@@ -29,18 +30,76 @@ export async function promptInstall(): Promise<boolean> {
   const evt = deferredPrompt;
   deferredPrompt = null;
   uiState.canInstall = false;
-  await evt.prompt();
-  const choice = await evt.userChoice;
-  return choice.outcome === 'accepted';
+  try {
+    await evt.prompt();
+    const choice = await evt.userChoice;
+    return choice.outcome === 'accepted';
+  } catch {
+    return false;
+  }
 }
 
-/** Tell a waiting service worker to activate, then reload to the new build. */
+export function canApplyUpdate(): boolean {
+  return (
+    uiState.gameState === 'MENU' &&
+    uiState.networkStatus === 'disconnected' &&
+    !uiState.isMultiplayer
+  );
+}
+
+/** Only an explicit menu action can reload this tab. */
 export function applyUpdate() {
-  if (waitingWorker) {
-    waitingWorker.postMessage('SKIP_WAITING');
-  } else {
+  if (!canApplyUpdate() || !uiState.needsRefresh || updateRequested) return;
+  if (!waitingWorker || waitingWorker.state !== 'installed') {
     window.location.reload();
+    return;
   }
+  updateRequested = true;
+  waitingWorker.postMessage('SKIP_WAITING');
+}
+
+async function registerWorker() {
+  const workers = navigator.serviceWorker;
+  const script = new URL(import.meta.env.BASE_URL + 'sw.js', document.baseURI);
+  const controlled = () => workers.controller?.scriptURL === script.href;
+  let hadController = controlled();
+
+  // clients.claim() also fires on the first install and in other tabs.
+  workers.addEventListener('controllerchange', () => {
+    if (!controlled()) return;
+    waitingWorker = null;
+    if (updateRequested && canApplyUpdate()) window.location.reload();
+    else if (hadController) uiState.needsRefresh = true;
+    updateRequested = false;
+    hadController = true;
+  });
+  workers.addEventListener('message', (event) => {
+    if (event.source !== waitingWorker || event.data !== 'UPDATE_BLOCKED') return;
+    updateRequested = false;
+    showToast('Close other GeoFighters tabs before updating.');
+  });
+
+  const registration = await workers.register(script, { updateViaCache: 'none' });
+  function watchUpdate() {
+    const worker = registration.waiting ?? registration.installing;
+    if (!worker) return;
+    function checkState() {
+      if (worker?.state === 'installed' && registration.active && registration.active !== worker) {
+        waitingWorker = worker;
+        uiState.needsRefresh = true;
+      }
+    }
+    worker.addEventListener('statechange', checkState);
+    checkState();
+  }
+  registration.addEventListener('updatefound', watchUpdate);
+  watchUpdate();
+
+  // Installed apps can resume without a navigation. Avoid competing with
+  // gameplay or party traffic when checking for a newer release.
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && canApplyUpdate()) void registration.update().catch(() => {});
+  });
 }
 
 /** True when the game runs inside an iframe (e.g. embedded on a game portal). */
@@ -83,43 +142,9 @@ export function initPWA() {
 
   // Register the service worker (production only — avoids caching the dev server).
   if ('serviceWorker' in navigator && import.meta.env.PROD) {
-    window.addEventListener('load', () => {
-      navigator.serviceWorker
-        .register(`${import.meta.env.BASE_URL}sw.js`)
-        .then((reg) => {
-          // A new worker is installing while the page is already controlled → update available.
-          reg.addEventListener('updatefound', () => {
-            const sw = reg.installing;
-            if (!sw) return;
-            sw.addEventListener('statechange', () => {
-              if (sw.state === 'installed' && navigator.serviceWorker.controller) {
-                waitingWorker = reg.waiting;
-                uiState.needsRefresh = true;
-              }
-            });
-          });
-
-          // iOS resumes installed PWAs from memory without a navigation, so
-          // updates would never be discovered — check whenever the app
-          // returns to the foreground.
-          document.addEventListener('visibilitychange', () => {
-            if (!document.hidden) {
-              reg.update().catch(() => {
-                /* best-effort */
-              });
-            }
-          });
-        })
-        .catch(() => {
-          /* registration is best-effort */
-        });
-
-      let reloaded = false;
-      navigator.serviceWorker.addEventListener('controllerchange', () => {
-        if (reloaded) return;
-        reloaded = true;
-        window.location.reload();
-      });
-    });
+    const register = () => void registerWorker().catch(() => {});
+    // The dynamic game import may settle after the window's load event.
+    if (document.readyState === 'complete') register();
+    else window.addEventListener('load', register, { once: true });
   }
 }

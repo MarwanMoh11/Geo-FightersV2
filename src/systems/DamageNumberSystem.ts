@@ -1,178 +1,160 @@
 /**
- * Floating damage numbers (Vampire Survivors style).
- *
- * A pool of absolutely-positioned DOM elements is projected from world
- * space to screen space each frame. DOM is fine here: at most a few
- * dozen labels are alive at once, and it gets crisp text, sub-pixel
- * positioning, and CSS styling for free on both desktop and mobile.
+ * Keep damage readable without painting over the ship. Short bursts in a
+ * small patch of the arena share one total. The pilot always owns slot zero,
+ * even when an explosion would otherwise exhaust the entire label budget.
  */
-import * as THREE from 'three';
-import { shouldShowDamageNumbers } from '../core/SettingsManager';
+import { Vector3, type Camera } from 'three';
+import { isMotionReduced, shouldShowDamageNumbers } from '../core/SettingsManager';
 
-const POOL_SIZE = 40;
-const LIFETIME = 0.75;
-const RISE_WORLD_UNITS = 1.6;
-
-type DamageVariant = 'enemy' | 'player' | 'aoe';
-
-interface DamageLabel {
+type Variant = 'enemy' | 'player' | 'aoe';
+interface Label {
   el: HTMLDivElement;
-  active: boolean;
-  life: number;
-  world: THREE.Vector3;
-  jitterX: number;
-  /**
-   * Last values written to the element. Assigning `className` or `display`
-   * invalidates the element's computed style even when the value is identical,
-   * and at horde density labels are recycled hundreds of times a second — the
-   * profile showed thousands of style recalculations per second coming from
-   * here. Mirroring the state lets us skip the write when nothing changed.
-   * `transform`/`opacity` are exempt: they genuinely change every frame and
-   * are compositor-only, so they never hit style recalc.
-   */
-  lastClass: string;
+  position: Vector3;
+  age: number;
+  amount: number;
+  critical: boolean;
+  variant: Variant;
+  dirty: boolean;
   shown: boolean;
 }
+const MAX = 22;
+const labels: Label[] = [];
+const projected = new Vector3();
+const takenX = new Float32Array(MAX),
+  takenY = new Float32Array(MAX);
+let budget = MAX;
+let mergeDistanceSq = 1.6;
 
-let layer: HTMLDivElement | null = null;
-const pool: DamageLabel[] = [];
-const _projected = new THREE.Vector3();
-
-/**
- * Create the damage number DOM layer and pre-allocate the label pool.
- */
 export function initDamageNumbers() {
-  if (layer) return;
-  layer = document.createElement('div');
+  if (labels.length || typeof document === 'undefined') return;
+  const layer = document.createElement('div');
   layer.id = 'damage-number-layer';
-  document.body.appendChild(layer);
-
-  for (let i = 0; i < POOL_SIZE; i++) {
+  layer.setAttribute('aria-hidden', 'true');
+  for (let i = 0; i < MAX; i++) {
     const el = document.createElement('div');
     el.className = 'damage-number';
     el.style.display = 'none';
-    layer.appendChild(el);
-    pool.push({
+    layer.append(el);
+    labels.push({
       el,
-      active: false,
-      life: 0,
-      world: new THREE.Vector3(),
-      jitterX: 0,
-      lastClass: 'damage-number',
+      position: new Vector3(),
+      age: 0,
+      amount: 0,
+      critical: false,
+      variant: 'enemy',
+      dirty: false,
       shown: false,
     });
   }
+  document.body.append(layer);
 }
 
-/** Assign a class / visibility only when it actually differs. */
-function setClass(label: DamageLabel, cls: string): void {
-  if (label.lastClass !== cls) {
-    label.lastClass = cls;
-    label.el.className = cls;
-  }
+function show(label: Label, visible: boolean) {
+  if (label.shown === visible) return;
+  label.shown = visible;
+  label.el.style.display = visible ? 'block' : 'none';
 }
 
-function setShown(label: DamageLabel, shown: boolean): void {
-  if (label.shown !== shown) {
-    label.shown = shown;
-    label.el.style.display = shown ? 'block' : 'none';
-  }
-}
-
-/**
- * Spawn a floating damage number at a world position.
- *
- * @param {THREE.Vector3} position - world position to display the number at
- * @param {number} amount - damage value to display
- * @param {DamageVariant} [variant='enemy'] - visual variant (enemy, player, or aoe)
- * @param {boolean} [isCrit=false] - whether to show the CRIT label
- */
 export function spawnDamageNumber(
-  position: THREE.Vector3,
+  position: Vector3,
   amount: number,
-  variant: DamageVariant = 'enemy',
-  isCrit: boolean = false,
+  variant: Variant = 'enemy',
+  critical = false,
 ) {
-  if (!layer || !shouldShowDamageNumbers()) return;
-
-  // Reuse a free slot, or steal the oldest active one under burst load
-  let label = pool.find((l) => !l.active);
-  if (!label) {
-    label = pool.reduce((oldest, l) => (l.life > oldest.life ? l : oldest), pool[0]);
+  if (!labels.length || !shouldShowDamageNumbers() || !Number.isFinite(amount) || amount <= 0)
+    return;
+  const incoming = variant === 'player';
+  let target = incoming ? labels[0] : undefined;
+  if (!incoming) {
+    for (let i = 1; i < budget; i++) {
+      const label = labels[i];
+      if (!label.amount) {
+        target ??= label;
+        continue;
+      }
+      if (label.age > 0.14) continue;
+      const dx = label.position.x - position.x,
+        dz = label.position.z - position.z;
+      if (dx * dx + dz * dz > mergeDistanceSq) continue;
+      label.amount += amount;
+      label.critical ||= critical;
+      label.dirty = true;
+      return;
+    }
   }
-
-  label.active = true;
-  label.life = 0;
-  label.world.copy(position);
-  label.world.y += 1.2; // start above the sprite, not at its feet
-  label.jitterX = (Math.random() - 0.5) * 36;
-
-  const rounded = Math.max(1, Math.round(amount));
-
-  if (isCrit) {
-    label.el.textContent = `${rounded}! CRIT`;
-    setClass(label, 'damage-number crit');
-  } else {
-    label.el.textContent = variant === 'player' ? `-${rounded}` : String(rounded);
-    setClass(label, `damage-number ${variant}${rounded >= 25 ? ' big' : ''}`);
-  }
-
-  setShown(label, true);
+  if (!target) return;
+  if (incoming && target.amount && target.age < 0.18) target.amount += amount;
+  else target.amount = amount;
+  target.position.copy(position);
+  target.age = 0;
+  target.variant = variant;
+  target.critical = critical;
+  target.dirty = true;
 }
 
-/** Hide everything immediately (used on restart). */
 export function clearDamageNumbers() {
-  for (const label of pool) {
-    label.active = false;
-    setShown(label, false);
+  for (const label of labels) {
+    label.amount = 0;
+    show(label, false);
   }
 }
 
-/**
- * Per-frame damage number tick: project each active label from world space to
- * screen space and animate its rise, scale, and fade.
- *
- * @param {number} dt - delta time since last frame in seconds
- * @param {THREE.Camera} camera - the camera used for world-to-screen projection
- */
-export function DamageNumberSystem(dt: number, camera: THREE.Camera) {
-  if (!layer) return;
+function paint(label: Label) {
+  const { el, critical, variant } = label;
+  const damage = Math.max(1, Math.round(label.amount));
+  const text = variant === 'player' ? '-' + damage : critical ? damage + '!' : String(damage);
+  const kind = 'damage-number ' + (critical ? 'crit' : variant + (damage >= 25 ? ' big' : ''));
+  if (el.className !== kind) el.className = kind;
+  if (el.textContent !== text) el.textContent = text;
+  label.dirty = false;
+}
 
-  const halfW = window.innerWidth / 2;
-  const halfH = window.innerHeight / 2;
-
-  for (const label of pool) {
-    if (!label.active) continue;
-
-    label.life += dt;
-    const t = label.life / LIFETIME;
-    if (t >= 1) {
-      label.active = false;
-      setShown(label, false);
+export function DamageNumberSystem(dt: number, camera: Camera) {
+  if (!labels.length) return;
+  const w = window.innerWidth / 2,
+    h = window.innerHeight / 2;
+  const compact = Math.min(w, h) < 245;
+  const reduced = isMotionReduced();
+  const enabled = shouldShowDamageNumbers();
+  budget = compact ? 10 : MAX;
+  mergeDistanceSq = compact ? 5.2 : 1.8;
+  let placed = 0;
+  for (let i = 0; i < MAX; i++) {
+    const label = labels[i];
+    if (!label.amount) continue;
+    const player = i === 0;
+    label.age += dt;
+    const t = label.age / (player ? 0.74 : 0.54);
+    if (!enabled || i >= budget || t >= 1) {
+      label.amount = 0;
+      show(label, false);
       continue;
     }
-
-    // Ease-out rise in world space, then project to the screen
-    const rise = RISE_WORLD_UNITS * (1 - Math.pow(1 - t, 3));
-    _projected.copy(label.world);
-    _projected.y += rise;
-    _projected.project(camera);
-
-    if (_projected.z > 1) {
-      // Behind the camera — never visible from the top-down rig, but be safe
-      setShown(label, false);
-      label.active = false;
-      continue;
+    projected.copy(label.position);
+    projected.y += 0.65;
+    projected.project(camera);
+    const x = (1 + projected.x) * w;
+    // Pixel offset is stable at every zoom. Never cover the cockpit with a hit.
+    const y = (1 - projected.y) * h - (player ? 42 : 12) - (reduced ? 0 : 21 * (1 - (1 - t) ** 2));
+    let visible = projected.z <= 1 && x > 0 && x < w * 2 && y > 0 && y < h * 2;
+    if (!player && Math.abs(x - w) < 27 && Math.abs(y - h) < 24) visible = false;
+    for (let j = 0; visible && j < placed; j++) {
+      if (Math.abs(x - takenX[j]) < 36 && Math.abs(y - takenY[j]) < 19) visible = false;
     }
-
-    const x = _projected.x * halfW + halfW + label.jitterX;
-    const y = -_projected.y * halfH + halfH;
-
-    // Quick pop-in, then shrink-fade on the way out
-    const scale = t < 0.12 ? 0.6 + (t / 0.12) * 0.55 : 1.15 - (t - 0.12) * 0.35;
-    const opacity = t < 0.6 ? 1 : 1 - (t - 0.6) / 0.4;
-
-    label.el.style.transform = `translate(-50%, -50%) translate(${x}px, ${y}px) scale(${scale})`;
-    label.el.style.opacity = String(opacity);
+    show(label, visible);
+    if (!visible) continue;
+    takenX[placed] = x;
+    takenY[placed++] = y;
+    if (label.dirty) paint(label);
+    const scale = reduced ? 1 : 1 + 0.13 * Math.max(0, 1 - t * 5);
+    label.el.style.transform =
+      'translate(-50%, -50%) translate(' +
+      Math.round(x) +
+      'px,' +
+      Math.round(y) +
+      'px) scale(' +
+      scale +
+      ')';
+    label.el.style.opacity = String(Math.min(1, (1 - t) * 2.7));
   }
 }

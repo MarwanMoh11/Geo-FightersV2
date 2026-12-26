@@ -1,5 +1,7 @@
 # 🚀 GeoFighters: 2026 Tech Stack Migration Roadmap
 
+> Historical planning document. See the [release guide](docs/RELEASE.md) for the current build and deployment procedure.
+
 This document outlines the strategic technical migration path to prepare **GeoFighters** for the 2026 web gaming landscape. The goal is to leverage "Next-Gen" browser capabilities to achieve console-quality performance and scale.
 
 ## 📅 Phase 1: The Rendering Revolution (WebGPU)

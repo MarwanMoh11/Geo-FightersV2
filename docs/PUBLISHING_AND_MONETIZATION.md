@@ -1,5 +1,7 @@
 # GeoFighters — Publishing & Monetization Report
 
+> Historical planning document. See the [release guide](RELEASE.md) for the current build and deployment procedure.
+
 Where to publish the game, what each platform pays, what they require, and the
 recommended rollout order. Figures reflect publicly documented terms as of
 mid-2026 — always re-check a platform's docs before signing anything.

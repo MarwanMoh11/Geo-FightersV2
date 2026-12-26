@@ -2,7 +2,7 @@
  * CoopSystem — co-op life cycle: ghosts, downs, and revives. HOST-authoritative.
  *
  * Rules:
- * - A player at 0 HP becomes a ghost: they keep moving (spectator roam) but
+ * - A player at 0 HP becomes a ghost: they can drift to a teammate but
  *   can't fire (WeaponSystem gate), can't be hit (CollisionSystem gate), can't
  *   collect loot (LootSystem gate) or open chests (ChestSystem gate).
  * - An ALIVE teammate standing within REVIVE_RADIUS of a ghost channels a
@@ -13,7 +13,8 @@
  *   checks that on each death).
  */
 
-import { world } from '../core/world';
+import { triggerGameOver } from './GameManager';
+import { world, type Entity } from '../core/world';
 import { uiState, announce } from '../core/UIState.svelte.ts';
 import { broadcastGameEvent } from '../core/network';
 import { playLevelUp } from '../core/audio';
@@ -24,7 +25,7 @@ const REVIVE_DECAY = 0.5; // progress lost per second when nobody is near
 const REVIVE_HP_FRACTION = 0.5;
 const REVIVE_IFRAMES = 2.0;
 
-const _players: any[] = [];
+const _players: Entity[] = [];
 
 /**
  * Per-frame co-op tick: track ghost states, decay revive progress when no
@@ -38,32 +39,45 @@ export function CoopSystem(dt: number) {
 
   _players.length = 0;
   for (const p of world.with('isPlayer', 'position', 'health')) {
-    _players.push(p);
+    if (!p.away) _players.push(p);
   }
-  if (_players.length < 2) return;
+  if (!_players.length) return;
+  if (!_players.some((p) => (p.health?.current ?? 0) > 0)) {
+    triggerGameOver();
+    return;
+  }
 
   for (const ghost of _players) {
+    if (!ghost.health) continue;
     const isDead = ghost.health.current <= 0;
 
     // Announce downs exactly once per death
-    if (isDead && !ghost._downAnnounced) {
-      ghost._downAnnounced = true;
+    if (isDead && !ghost.downAnnounced) {
+      ghost.downAnnounced = true;
+      ghost.velocity.set(0, 0, 0);
+      ghost.netX = ghost.netZ = ghost.netAt = undefined;
+      ghost.netGrace = 0.35;
+      ghost.isDiving = false;
+      ghost.knockback?.set(0, 0, 0);
       ghost.reviveProgress = 0;
       const name = ghost.isLocalPlayer
         ? uiState.playerName || 'HOST'
         : ghost.playerName || 'PLAYER';
-      announce(`${name} IS DOWN`);
-      broadcastGameEvent('player-down', { name });
+      // Only squadmates need this banner. The affected pilot already has
+      // a down marker, health readout and steering prompt around their ship.
+      if (!ghost.isLocalPlayer) announce(`${name} IS DOWN`);
+      broadcastGameEvent('player-down', { name, connectionId: ghost.connectionId });
     }
     if (!isDead) {
-      ghost._downAnnounced = false;
+      ghost.reviveProgress = 0;
+      ghost.downAnnounced = false;
       continue;
     }
 
     // Is an alive teammate close enough to channel the revive?
     let reviverNear = false;
     for (const p of _players) {
-      if (p === ghost || p.health.current <= 0) continue;
+      if (p === ghost || p.isDiving || p.terminalId || !p.health || p.health.current <= 0) continue;
       const dx = p.position.x - ghost.position.x;
       const dz = p.position.z - ghost.position.z;
       if (dx * dx + dz * dz < REVIVE_RADIUS_SQ) {
@@ -77,9 +91,10 @@ export function CoopSystem(dt: number) {
       if (ghost.reviveProgress >= 1) {
         // Back up! Half health + brief i-frames so they aren't chain-downed.
         ghost.health.current = Math.max(1, Math.round(ghost.health.max * REVIVE_HP_FRACTION));
+        ghost.downedBy = undefined;
         ghost.invulnTimer = REVIVE_IFRAMES;
         ghost.reviveProgress = 0;
-        ghost._downAnnounced = false;
+        ghost.downAnnounced = false;
         // Clear any state that only makes sense while they were up. A player
         // downed mid-dive is ejected client-side, but the host must not hold a
         // stale `isDiving` for even a frame — it parks their body and disarms

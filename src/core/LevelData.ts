@@ -70,7 +70,7 @@ export const LEVEL_THE_PIT: LevelConfig = {
   name: 'THE PIT',
   mapWidth: PIT_SIZE,
   mapHeight: PIT_SIZE,
-  spawnPoint: { x: 0, z: 16 },
+  spawnPoint: { x: 0, z: 0 },
   groundTexture: '/textures/environments/ground_asphalt.jpg',
   backgroundColor: 0x0a0a12,
 
@@ -249,6 +249,45 @@ export const LEVEL_THE_PIT: LevelConfig = {
       asset: '/textures/environments/prop_metal.jpg',
     },
   ],
+};
+
+/** Both arenas share their outer breach terminals so learned routes carry
+ * over. Four capacitors and four banks of server racks divide the Core into
+ * a safe starting cross and wide outer loops. */
+export type ArenaId = 'pit' | 'data_core';
+const capacitor = (id: string, x: number, z: number, width = 6, depth = 6): Obstacle => ({
+  id: 'core_' + id,
+  x,
+  z,
+  width,
+  depth,
+  height: 3.4,
+  type: 'prop',
+  blocking: true,
+});
+export const LEVEL_DATA_CORE: LevelConfig = {
+  name: 'DATA CORE',
+  mapWidth: PIT_SIZE,
+  mapHeight: PIT_SIZE,
+  spawnPoint: { x: 0, z: 0 },
+  backgroundColor: 0x0b071b,
+  obstacles: [
+    ...LEVEL_THE_PIT.obstacles
+      .filter((o) => o.type === 'wall' || o.id.startsWith('vending_'))
+      .map((o) => ({ ...o })),
+    capacitor('nw', -12, -11),
+    capacitor('ne', 12, -11),
+    capacitor('sw', -12, 11),
+    capacitor('se', 12, 11),
+    capacitor('north', 0, -34, 15, 4),
+    capacitor('south', 0, 34, 15, 4),
+    capacitor('west', -36, 0, 4, 15),
+    capacitor('east', 36, 0, 4, 15),
+  ],
+};
+export const ARENAS: Record<ArenaId, LevelConfig> = {
+  pit: LEVEL_THE_PIT,
+  data_core: LEVEL_DATA_CORE,
 };
 
 // --- LEVEL DEBUG: SANDBOX ---
