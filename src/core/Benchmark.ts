@@ -1,3 +1,4 @@
+import { debugFlag } from './debug';
 interface BenchmarkApi {
   trace(name: string): () => void;
   endFrame(): void;
@@ -11,10 +12,7 @@ const DUMB: BenchmarkApi = {
 };
 
 function createBenchmark(): BenchmarkApi {
-  if (
-    typeof window === 'undefined' ||
-    !new URLSearchParams(window.location.search).has('benchmark')
-  ) {
+  if (!debugFlag('benchmark')) {
     return DUMB;
   }
 

@@ -23,8 +23,9 @@
 
 import * as THREE from 'three';
 import { world, type Entity } from '../../core/world';
-import { spawnEnemy, EnemyType } from '../../core/factories';
-import { THEME } from '../../core/DiveScenes';
+import { publishInstances } from '../../core/instances';
+import { spawnEnemy } from '../../core/factories';
+import { EnemyType } from '../../core/enemyTypes';
 import type { BreachKind } from '../BreachSystem';
 
 /** Hard ceiling on live constructs. Instanced rendering makes this cheap. */
@@ -87,6 +88,20 @@ function geo(): Record<string, THREE.BufferGeometry> {
       [EnemyType.FIREWALL]: new THREE.BoxGeometry(1.35, 1.35, 1.35),
       [EnemyType.WARDEN]: new THREE.OctahedronGeometry(0.85, 0),
     };
+    // Bake contrasting facets directly into the three shared solids. Their
+    // rotating highlights read without adding lights to a crowded scene.
+    for (const g of Object.values(GEO)) {
+      const normals = g.getAttribute('normal');
+      const rgb = [];
+      for (let i = 0; i < normals.count; i++) {
+        const k =
+          0.23 +
+          0.77 *
+            Math.max(0, normals.getY(i) * 0.8 - normals.getX(i) * 0.48 + normals.getZ(i) * 0.35);
+        rgb.push(k, k, k);
+      }
+      g.setAttribute('color', new THREE.Float32BufferAttribute(rgb, 3));
+    }
   }
   return GEO;
 }
@@ -110,31 +125,37 @@ const _col = new THREE.Color();
 const _white = new THREE.Color(0xffffff);
 
 /** Build the horde's instanced meshes into the dive scene. */
-export function createIceRenderer(scene: THREE.Scene, kind: BreachKind): IceRenderer {
-  const theme = THEME[kind] ?? THEME.depot;
+export function createIceRenderer(scene: THREE.Scene): IceRenderer {
   const g = geo();
   const solid = new Map<string, THREE.InstancedMesh>();
   const wire = new Map<string, THREE.InstancedMesh>();
   const mats: THREE.Material[] = [];
 
   for (const type of TYPES) {
+    // Threats keep their red/pink silhouettes across the six deck palettes.
+    // Render below the ship so a crowded hold point never swallows the pilot.
     const fillMat = new THREE.MeshBasicMaterial({
-      color: theme.gridAccent,
+      color:
+        type === EnemyType.FIREWALL ? 0xdd3857 : type === EnemyType.WARDEN ? 0xd828af : 0xff3253,
+      vertexColors: true,
       transparent: true,
-      opacity: 0.55,
+      opacity: 0.96,
       depthWrite: false,
     });
     const wireMat = new THREE.MeshBasicMaterial({
-      color: theme.accent,
+      color:
+        type === EnemyType.FIREWALL ? 0xff765d : type === EnemyType.WARDEN ? 0xff88ff : 0xff8894,
       wireframe: true,
       transparent: true,
-      opacity: 0.95,
+      opacity: 0.57,
       depthWrite: false,
     });
     mats.push(fillMat, wireMat);
 
     const s = new THREE.InstancedMesh(g[type], fillMat, MAX_DIVE_ICE);
     const w = new THREE.InstancedMesh(g[type], wireMat, MAX_DIVE_ICE);
+    s.renderOrder = -2;
+    w.renderOrder = -1;
     for (const m of [s, w]) {
       m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       // Instance positions live in the matrices, so the mesh's own bounding
@@ -182,7 +203,7 @@ export function renderIce(r: IceRenderer, list: Ice[], time: number): void {
     _scl.setScalar(scale);
     _mat.compose(_pos, _quat, _scl);
 
-    _col.setHex(flashing ? 0xffffff : 0xbbbbbb);
+    _col.setScalar(flashing ? 3.2 : 1);
 
     const s = r.solid.get(ice.type);
     const w = r.wire.get(ice.type);
@@ -198,12 +219,10 @@ export function renderIce(r: IceRenderer, list: Ice[], time: number): void {
   }
 
   for (const type of TYPES) {
-    for (const m of [r.solid.get(type), r.wire.get(type)]) {
-      if (!m) continue;
-      m.count = counts[type];
-      m.instanceMatrix.needsUpdate = true;
-      if (m.instanceColor) m.instanceColor.needsUpdate = true;
-    }
+    const solid = r.solid.get(type);
+    const wire = r.wire.get(type);
+    if (solid) publishInstances(solid, counts[type]);
+    if (wire) publishInstances(wire, counts[type]);
   }
 }
 
@@ -248,8 +267,7 @@ export function spawnIce(
   if (security >= 2 && roll < 0.14) type = EnemyType.WARDEN;
   else if (security >= 1 && roll < 0.28) type = EnemyType.FIREWALL;
 
-  const entity = spawnEnemy(scene, x, z, type as EnemyType, 1, 1);
-  entity.isICE = true;
+  const entity = spawnEnemy(scene, x, z, type as EnemyType, 1, 1, false, 1, true);
 
   const hp = Math.max(
     1,

@@ -1,18 +1,7 @@
 <script lang="ts">
-  // --- BREACH OVERLAY: the JACK IN mini-game shell (Phase 1.96 → 2.0) ---
-  // Owns the frame every hack shares — header, countdown, co-op shield,
-  // eject — and mounts one of FOUR games chosen by node kind:
-  //
-  //   GRID RUNNER    maze + antivirus chasers (bank / stash-den fog)
-  //   CRACK TIMER    lock-picking dial, shrinking arcs (armory / stash den)
-  //   CODE CASCADE   glyph memory, shuffling keypad (depot / relay)
-  //   CIRCUIT ROUTE  rotate conduits, ICE re-scrambles (substation / relay)
-  //
-  // Two kinds roll a coin between two games so repeat visits stay fresh.
-  // Every game is tap-native (pointer events, no keyboard required) and
-  // security 0-3 scales its parameters. Reports back via resolveBreach().
   import { onMount } from 'svelte';
   import { uiState, saveLocal } from '../core/UIState.svelte.ts';
+  import { readLocal } from '../core/storage';
   import { resolveBreach } from '../systems/BreachSystem';
   import { playMenuClick } from '../core/audio';
   import { haptics } from '../core/haptics';
@@ -21,8 +10,11 @@
   import CodeCascade from './breach/CodeCascade.svelte';
   import CircuitRoute from './breach/CircuitRoute.svelte';
   import TutorialDemo from './breach/TutorialDemo.svelte';
+  import Icon from './Icon.svelte';
 
   const breach = uiState.breach!;
+  let panel: HTMLElement;
+  const touch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
   const kind = breach.kind;
   const sec = breach.security;
   const isCypher = uiState.selectedCharacter === 'cypher';
@@ -64,54 +56,60 @@
     cascade: 'CODE CASCADE',
     route: 'CIRCUIT ROUTE',
   };
-  const GAME_HINTS: Record<GameId, string> = {
-    runner: 'REACH THE GREEN EXIT — SWIPE / D-PAD / WASD',
-    crack: 'TAP WHEN THE NEEDLE IS IN THE GLOWING ARC — AVOID RED',
-    cascade: 'WATCH THE GLYPHS, THEN TAP THEM BACK IN ORDER',
-    route: 'TAP CONDUITS TO ROTATE — BRIDGE ⚡ TO ◉',
+  const pad = $derived(uiState.usingGamepad);
+  const PAD_HINTS: Record<GameId, string> = {
+    runner: 'Use the left stick or D-pad to reach the green exit.',
+    crack: 'Press A in the lit arc. Avoid red.',
+    cascade: 'Move with the D-pad. Press A to select.',
+    route: 'Choose a tile with the D-pad. Press A to rotate.',
   };
-
-  /* First-time rules card.
-     Four different mini-games, each with rules you cannot infer, previously
-     explained by one line of 10px footer text while the trace clock was
-     already running. Each game now teaches itself once, with the clock held,
-     and never interrupts again. */
-  /* The demo above carries the mechanic; the text is reduced to one
-     imperative goal and one consequence. Anything longer competes with the
-     animation for attention and loses. */
-  interface Rules {
-    goal: string;
-    warn: string;
-  }
-  const GAME_RULES: Record<GameId, Rules> = {
+  const GAME_HINTS: Record<GameId, string> = {
+    runner: touch
+      ? 'Swipe or use the pad to reach the green exit.'
+      : 'Use WASD or arrows to reach the green exit.',
+    crack: touch ? 'Tap in the lit arc. Avoid red.' : 'Press Space in the lit arc. Avoid red.',
+    cascade: touch ? 'Repeat the symbols in order.' : 'Arrow keys move. Enter selects a symbol.',
+    route: touch
+      ? 'Rotate the tiles to connect both sides.'
+      : 'Arrow keys move. Enter rotates a tile.',
+  };
+  const GAME_RULES = $derived<Record<GameId, { goal: string; warn: string }>>({
     runner: {
-      goal: 'Swipe to reach the green exit.',
-      warn: 'Red antivirus nodes hunt you. One touch ends the breach.',
+      goal: pad
+        ? PAD_HINTS.runner
+        : touch
+          ? 'Swipe to reach the green exit.'
+          : 'Reach the green exit with WASD or arrows.',
+      warn: 'Avoid the red guards. A collision ends the hack.',
     },
     crack: {
-      goal: 'Tap when the needle crosses the lit arc.',
-      warn: 'Missing the arc costs you time.',
+      goal: pad
+        ? 'Press A when the needle enters the lit arc.'
+        : touch
+          ? 'Tap as the needle enters the lit arc.'
+          : 'Press Space when the needle enters the lit arc.',
+      warn: 'Avoid the red arc. Misses cost time.',
     },
     cascade: {
-      goal: 'Watch the glyphs, then tap them back in order.',
-      warn: 'A wrong glyph costs time and replays the code.',
+      goal: 'Watch the symbols, then repeat them in order.',
+      warn: pad
+        ? PAD_HINTS.cascade
+        : touch
+          ? 'A wrong tap replays the sequence and costs time.'
+          : 'Move with the arrows and press Enter to select.',
     },
     route: {
-      goal: 'Tap conduits to rotate them and connect ⚡ to ◉.',
-      warn: 'On corrupted nodes, ICE re-scrambles tiles while you work.',
+      goal: 'Connect the power source on the left to the target on the right.',
+      warn: pad
+        ? PAD_HINTS.route
+        : touch
+          ? 'Tap any tile to rotate it clockwise.'
+          : 'Use the arrows to select a tile and Enter to rotate it.',
     },
-  };
+  });
 
   const RULES_KEY = `geo_breach_rules_${plan.game}`;
-  const rulesSeen =
-    typeof window !== 'undefined' &&
-    (() => {
-      try {
-        return localStorage.getItem(RULES_KEY) === '1';
-      } catch {
-        return false;
-      }
-    })();
+  const rulesSeen = readLocal(RULES_KEY) === '1';
 
   /* First time with this game, the demo is followed by live coaching on the
      real board — pulsing the exact thing to act on — because a demo teaches
@@ -122,6 +120,7 @@
     playMenuClick();
     haptics.select();
     saveLocal(RULES_KEY, '1');
+    panel.focus({ preventScroll: true });
     phase = 'intro';
   }
 
@@ -149,6 +148,7 @@
   let timeLeft = $state(timeLimit);
   // 'rules' holds the clock at zero elapsed until the player says go.
   let phase = $state<'rules' | 'intro' | 'run' | 'done'>(rulesSeen ? 'intro' : 'rules');
+  let resolveTimer: ReturnType<typeof setTimeout> | undefined;
   let resultText = $state('');
   let resultClass = $state('');
   let flashMsg = $state('');
@@ -177,33 +177,95 @@
       resultText = 'EJECTED';
       resultClass = 'fail';
     }
-    setTimeout(() => resolveBreach(outcome), outcome === 'win' ? 700 : 850);
+    resolveTimer = setTimeout(
+      () => {
+        if (uiState.breach === breach) resolveBreach(outcome);
+      },
+      outcome === 'win' ? 550 : 650,
+    );
   }
 
   const win = () => finish('win');
   const fail = () => finish('fail');
 
   function onKeyDown(e: KeyboardEvent): void {
-    if (e.code === 'Escape') {
+    if (
+      e.defaultPrevented ||
+      e.isComposing ||
+      e.ctrlKey ||
+      e.metaKey ||
+      e.altKey ||
+      uiState.networkRecovery
+    )
+      return;
+    if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      finish('abort');
+      if (!e.repeat) finish('abort');
+      return;
     }
+    if (e.key === 'Tab') {
+      const choices = panel.querySelectorAll<HTMLButtonElement>('button:enabled:not([inert] *)');
+      const first = choices[0],
+        last = choices[choices.length - 1];
+      if (!first) {
+        e.preventDefault();
+        return;
+      }
+      if (!panel.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (
+        e.shiftKey &&
+        (document.activeElement === first || document.activeElement === panel)
+      ) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+      return;
+    }
+    if (e.repeat && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      return;
+    }
+    if (phase === 'rules' && (e.key === 'Enter' || e.key === ' ') && e.target === panel) {
+      e.preventDefault();
+      dismissRules();
+      return;
+    }
+    if (phase !== 'run' || (plan.game !== 'route' && plan.game !== 'cascade')) return;
+    const cols = plan.game === 'route' ? (sec >= 2 ? 6 : 5) : 3;
+    const moves: Record<string, number> = {
+      ArrowLeft: -1,
+      ArrowRight: 1,
+      ArrowUp: -cols,
+      ArrowDown: cols,
+    };
+    if (!(e.key in moves) && !((e.key === 'Enter' || e.key === ' ') && e.target === panel)) return;
+    const buttons = Array.from(
+      panel.querySelectorAll<HTMLButtonElement>('.b-stage button:enabled'),
+    );
+    if (!buttons.length) return;
+    e.preventDefault();
+    const index = buttons.findIndex((button) => button === document.activeElement);
+    const next = index < 0 ? 0 : (index + moves[e.key] + buttons.length) % buttons.length;
+    buttons[next].focus({ preventScroll: true });
+    if (index < 0 && (e.key === 'Enter' || e.key === ' ')) buttons[next].click();
   }
 
-  /* The "JACKING IN…" beat runs whenever we enter `intro` — which is on
-     mount for a familiar game, or the moment the rules card is dismissed for
-     a first-timer. A plain onMount timer only covered the first case and
-     left anyone reading the rules stuck on the splash. */
   $effect(() => {
     if (phase !== 'intro') return;
     const t = setTimeout(() => {
       if (phase === 'intro') phase = 'run';
-    }, 900);
+    }, 460);
     return () => clearTimeout(t);
   });
 
   onMount(() => {
+    panel.focus({ preventScroll: true });
     window.addEventListener('keydown', onKeyDown, true);
 
     let last = performance.now();
@@ -221,6 +283,7 @@
 
     return () => {
       clearTimeout(flashTimer);
+      clearTimeout(resolveTimer);
       cancelAnimationFrame(raf);
       window.removeEventListener('keydown', onKeyDown, true);
     };
@@ -230,129 +293,130 @@
 <div class="breach-backdrop">
   <div
     class="breach-panel"
-    class:panel-rules={phase === 'rules'}
-    style={`--bcolor:${breach.color};`}
+    bind:this={panel}
+    class:runner={plan.game === 'runner'}
+    role="dialog"
+    aria-modal="true"
+    aria-label={GAME_NAMES[plan.game]}
+    tabindex="-1"
+    style:--bcolor={breach.color}
   >
-    <header class="b-head">
-      <span class="b-icon">{breach.icon}</span>
+    <header>
       <div class="b-title">
-        <div class="b-name">{breach.name}</div>
-        <div class="b-sub">
-          {GAME_NAMES[plan.game]} ·
-          {#if sec === 0}
-            SECURITY ZERO
-          {:else}
-            SECURITY {'▮'.repeat(sec)}{'▯'.repeat(3 - sec)}
-          {/if}
-          {#if breach.overclock}<span class="oc">OVERCLOCK ×2</span>{/if}
+        <div class="b-name"><Icon name="unlock" />{breach.name}</div>
+        <h2>{GAME_NAMES[plan.game]}</h2>
+      </div>
+      <div class="limits">
+        <span>Security {sec}/3</span>
+        {#if breach.overclock}<b>Overclock</b>{/if}
+      </div>
+      <div class="timer" class:urgent={timeLeft / timeLimit < 0.3}>
+        <div role="timer"><Icon name="timer" />{Math.ceil(timeLeft)}s</div>
+        <div class="track">
+          <i style:transform="scaleX({Math.max(0, timeLeft / timeLimit)})"></i>
         </div>
       </div>
-      <button class="b-quit" onpointerdown={() => finish('abort')} aria-label="Eject from breach">
-        <span class="b-quit-label">EJECT</span>
-        <span aria-hidden="true">✕</span>
+      {#if uiState.isMultiplayer}
+        {@const shield = Math.max(0, Math.min(1, uiState.breachShield))}
+        <div class="b-shield" class:urgent={shield < 0.35}>
+          <div><Icon name="shield" />Shield {Math.ceil(shield * 100)}%</div>
+          <div class="track"><i style:transform="scaleX({shield})"></i></div>
+        </div>
+      {/if}
+      <button
+        class="b-quit"
+        disabled={phase === 'done'}
+        onclick={() => finish('abort')}
+        aria-label="Eject from breach"
+      >
+        Eject {#if pad || !touch}<kbd>{pad ? 'B' : 'Esc'}</kbd>{/if}
       </button>
     </header>
 
-    <div class="b-timer">
-      <div
-        class="b-timer-fill"
-        class:hot={timeLeft / timeLimit < 0.3}
-        style={`width:${(timeLeft / timeLimit) * 100}%`}
-      ></div>
-    </div>
-    {#if uiState.isMultiplayer}
-      <div class="b-shield">
-        <div
-          class="b-shield-fill"
-          style={`width:${Math.max(0, uiState.breachShield) * 100}%`}
-        ></div>
-        <span class="b-shield-label">SHIELD — TEAM MUST HOLD THE DOOR</span>
-      </div>
-    {/if}
-
-    <div class="b-stage" class:stage-hidden={phase === 'rules'}>
-      {#if plan.game === 'runner'}
-        <GridRunner
-          {sec}
-          {coach}
-          overclock={breach.overclock}
-          mercy={isByte}
-          running={phase === 'run'}
-          variant={plan.variant === 'fog' ? 'fog' : 'chase'}
-          {win}
-          {fail}
-          {flash}
-        />
-      {:else if plan.game === 'crack'}
-        <CrackTimer
-          {sec}
-          {coach}
-          overclock={breach.overclock}
-          mercy={isByte}
-          running={phase === 'run'}
-          decoys={plan.variant === 'decoy'}
-          {win}
-          {flash}
-          {penalty}
-        />
-      {:else if plan.game === 'cascade'}
-        <CodeCascade
-          {sec}
-          {coach}
-          overclock={breach.overclock}
-          mercy={isByte}
-          running={phase === 'run'}
-          shuffle={plan.variant === 'shuffle'}
-          {win}
-          {flash}
-          {penalty}
-        />
-      {:else}
-        <CircuitRoute
-          {sec}
-          {coach}
-          overclock={breach.overclock}
-          mercy={isByte}
-          running={phase === 'run'}
-          corrupt={plan.variant === 'corrupt'}
-          {win}
-          {flash}
-        />
-      {/if}
-
-      {#if phase === 'intro'}
-        <div class="b-splash">JACKING IN…</div>
-      {:else if phase === 'done'}
-        <div class="b-splash {resultClass}">{resultText}</div>
-      {/if}
-      {#if flashMsg}<div class="b-flash">{flashMsg}</div>{/if}
-    </div>
-
-    <footer class="b-foot">
-      {GAME_HINTS[plan.game]}<span class="pointer-only">&nbsp;• ESC EJECTS</span>
-    </footer>
-
-    <!-- Rules overlay covers the WHOLE panel, not just the game stage: the
-         stage is locked to the game's own aspect ratio (13:9), which on a
-         phone is far too short to hold a demo plus its caption without
-         clipping the top of the card. -->
     {#if phase === 'rules'}
       {@const r = GAME_RULES[plan.game]}
-      <div class="b-rules menu-scroll">
-        <div class="b-rules-card">
-          <!-- The demo does the teaching: a looping miniature of the real
-               mechanic with a ghost finger showing the exact action. -->
-          <TutorialDemo game={plan.game} />
-          <div class="b-rules-copy">
-            <h3 class="b-rules-title">{GAME_NAMES[plan.game]}</h3>
-            <p class="b-rules-goal">{r.goal}</p>
-            <p class="b-rules-warn"><span aria-hidden="true">⚠</span> {r.warn}</p>
-            <button class="b-rules-go" onclick={dismissRules}>Start breach</button>
-            <p class="b-rules-foot">The clock starts when you tap.</p>
-          </div>
+      <div class="b-rules">
+        <div class="demo"><TutorialDemo game={plan.game} /></div>
+        <div class="instructions">
+          <h3>{r.goal}</h3>
+          <p>{r.warn}</p>
+          <button class="b-rules-go" onclick={dismissRules}
+            >Start breach {#if pad}<kbd aria-hidden="true">A</kbd>{:else}<Icon
+                name="arrow"
+              />{/if}</button
+          >
         </div>
       </div>
+    {:else}
+      <div class="b-stage" inert={phase !== 'run'}>
+        {#if plan.game === 'runner'}
+          <GridRunner
+            {sec}
+            {coach}
+            overclock={breach.overclock}
+            mercy={isByte}
+            running={phase === 'run'}
+            variant={plan.variant === 'fog' ? 'fog' : 'chase'}
+            {win}
+            {fail}
+            {flash}
+          />
+        {:else if plan.game === 'crack'}
+          <CrackTimer
+            {sec}
+            {coach}
+            overclock={breach.overclock}
+            mercy={isByte}
+            running={phase === 'run'}
+            decoys={plan.variant === 'decoy'}
+            {win}
+            {flash}
+            {penalty}
+          />
+        {:else if plan.game === 'cascade'}
+          <CodeCascade
+            {sec}
+            {coach}
+            overclock={breach.overclock}
+            mercy={isByte}
+            running={phase === 'run'}
+            shuffle={plan.variant === 'shuffle'}
+            {win}
+            {flash}
+            {penalty}
+          />
+        {:else}
+          <CircuitRoute
+            {sec}
+            {coach}
+            overclock={breach.overclock}
+            mercy={isByte}
+            running={phase === 'run'}
+            corrupt={plan.variant === 'corrupt'}
+            {win}
+            {flash}
+          />
+        {/if}
+
+        {#if phase === 'intro'}
+          <div class="b-splash">Connecting…</div>
+        {:else if phase === 'done'}
+          <div class="b-splash {resultClass}">{resultText}</div>
+        {/if}
+      </div>
     {/if}
+
+    <footer role="status" class:notice={!!flashMsg}>
+      {#if phase === 'rules'}
+        {uiState.isMultiplayer
+          ? 'Your squad must keep enemies away from the door.'
+          : 'Beat the hack to enter a dive and earn loot.'}
+      {:else if phase === 'done'}
+        {resultClass === 'win' ? 'Entering dive…' : 'Returning to the arena…'}
+      {:else}
+        {flashMsg || (pad ? PAD_HINTS : GAME_HINTS)[plan.game]}
+      {/if}
+    </footer>
   </div>
 </div>
 
@@ -360,336 +424,471 @@
   .breach-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 90;
-    /* Column + `margin:auto` on the panel rather than `align-items:center`:
-       a centred flex item taller than its container overflows in BOTH
-       directions and can't be scrolled back into view. On a landscape phone
-       that put the Start button — and the eject control — off-screen. */
+    z-index: var(--z-modal);
+    --pad: clamp(12px, 2vw, 22px);
+    --room: calc(100dvh - var(--safe-top) - var(--safe-bottom) - var(--pad) * 2);
+    padding: calc(var(--safe-top) + var(--pad)) calc(var(--safe-right) + var(--pad))
+      calc(var(--safe-bottom) + var(--pad)) calc(var(--safe-left) + var(--pad));
     display: flex;
     flex-direction: column;
-    overflow-y: auto;
-    /* pan-y, not none: GridRunner preventDefaults its own touchmove so swipe
-       -to-move still wins, and the other three games are pointerdown-only. */
-    touch-action: pan-y;
+    overflow: auto;
     overscroll-behavior: contain;
-    padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
-    background: rgba(3, 7, 13, 0.82);
-    backdrop-filter: blur(2px);
+    pointer-events: auto;
+    background: #030818dc;
+    backdrop-filter: blur(7px);
+    -webkit-backdrop-filter: blur(7px);
   }
-
-  /* The card chrome belongs to EVERY phase, not just the rules card.
-     It briefly lived only on `.panel-rules`, which left the actual mini-game
-     with no background, no border, no padding and no flex column — the
-     header, timer bar, board and hint all sat as loose blocks directly on the
-     blurred backdrop, touching each other. */
   .breach-panel {
-    /* Positioning context for the full-panel rules overlay */
-    position: relative;
-    /* The 3rd term keeps the game's 13:9 stage from outgrowing a short
-       viewport before scrolling is even needed. */
-    width: min(94vw, 580px, 82vh);
     margin: auto;
-    flex: 0 0 auto;
-    border: 1px solid var(--bcolor);
-    border-radius: 12px;
-    background: rgba(6, 12, 20, 0.96);
-    box-shadow:
-      0 0 26px color-mix(in srgb, var(--bcolor) 40%, transparent),
-      inset 0 0 60px rgba(0, 0, 0, 0.55);
-    padding: 0.7rem 0.8rem 0.55rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.45rem;
+    flex: none;
+    outline: none;
+    display: grid;
+    width: min(100%, 580px);
+    padding: 18px;
+    gap: 15px;
+    border-radius: 20px;
+    border: 1px solid color-mix(in srgb, var(--bcolor) 48%, #16304b);
+    background:
+      radial-gradient(
+        ellipse at 0% 0%,
+        color-mix(in srgb, var(--bcolor) 9%, transparent),
+        transparent 55%
+      ),
+      linear-gradient(150deg, #101f39, #070e22);
+    color: #eff7ff;
+    box-shadow: 0 18px 80px #0008;
   }
-  /* While the rules show, the stage is collapsed — so the 13:9 height cap
-     that the third term exists for doesn't apply and the card can use the
-     full comfortable width. */
-  .breach-panel.panel-rules {
-    width: min(94vw, 580px);
-  }
-
-  .b-head {
-    display: flex;
+  header {
+    display: grid;
+    gap: 8px 14px;
+    grid-template-columns: minmax(0, 1fr) auto auto;
     align-items: center;
-    gap: 0.55rem;
-  }
-  .b-icon {
-    font-size: 1.5rem;
-    filter: drop-shadow(0 0 6px var(--bcolor));
+    grid-template-areas: 'title timer quit' 'limits shield quit';
   }
   .b-title {
-    flex: 1;
-    min-width: 0;
+    grid-area: title;
+  }
+  .b-name,
+  .limits,
+  .timer > div:first-child,
+  .b-shield > div:first-child,
+  .b-quit,
+  .b-rules-go {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .b-name,
+  .limits,
+  .b-shield,
+  kbd {
+    font: 750 12px/1.2 var(--font-mono);
   }
   .b-name {
-    font-family: var(--font-heading);
-    font-size: 1.05rem;
-    letter-spacing: 0.12em;
     color: var(--bcolor);
-    text-shadow: 0 0 8px var(--bcolor);
+    text-transform: uppercase;
+    letter-spacing: 0.045em;
   }
-  .b-sub {
-    font-family: var(--font-mono);
-    font-size: 0.58rem;
-    color: rgba(255, 255, 255, 0.75);
-    letter-spacing: 0.08em;
+  .b-name :global(svg),
+  .b-shield :global(svg) {
+    width: 15px;
+    height: 15px;
+    flex: none;
   }
-  .oc {
-    margin-left: 0.5rem;
-    color: #ff3d77;
-    text-shadow: 0 0 6px #ff3d77;
-    animation: oc-blink 0.9s steps(2) infinite;
+  h2,
+  h3,
+  p {
+    margin: 0;
   }
-  @keyframes oc-blink {
-    50% {
-      opacity: 0.45;
-    }
+  h2 {
+    margin-top: 5px;
+    font: 850 21px/1.17 var(--font-heading);
   }
-  .b-quit {
-    flex: 0 0 auto;
-    /* Full tap target: bailing out of a breach under pressure shouldn't
-       need a precise stab at a 26px pill. */
-    min-height: var(--tap);
-    display: flex;
-    align-items: center;
-    gap: 0.3rem;
-    font-family: var(--font-mono);
-    font-size: var(--fs-micro);
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    padding: 0.45rem 0.75rem;
-    background: rgba(255, 61, 119, 0.12);
-    border: 1px solid rgba(255, 61, 119, 0.5);
-    border-radius: var(--r-sm);
-    color: #ff9db8;
+  .limits {
+    grid-area: limits;
+    color: #bbcde4;
+  }
+  .limits b {
+    color: #ffca6e;
+  }
+  .timer,
+  .b-shield {
+    --ink: var(--bcolor);
+    color: var(--ink);
+    grid-area: timer;
+    display: grid;
+    gap: 5px;
+    min-width: 104px;
+  }
+  .timer {
+    font: 900 23px/1 var(--font-mono);
+  }
+  .timer :global(svg),
+  .b-rules-go :global(svg) {
+    width: 18px;
+    height: 18px;
+  }
+  .b-shield {
+    --ink: #6af4dd;
+    grid-area: shield;
+  }
+  .urgent {
+    --ink: #ff7392;
+  }
+  .track {
+    height: 5px;
+    background: #2e405d;
+    border-radius: 2px;
+    overflow: hidden;
+  }
+  .track i {
+    display: block;
+    height: 100%;
+    width: 100%;
+    transform-origin: left;
+    background: var(--ink);
+  }
+  button {
+    min-height: 46px;
     cursor: pointer;
     touch-action: manipulation;
-    transition: background var(--transition-fast);
-  }
-  .b-quit:hover {
-    background: rgba(255, 61, 119, 0.24);
-  }
-  @media (max-width: 380px) {
-    .b-quit-label {
-      display: none;
-    }
-  }
-
-  /* While the rules are up the game stage is collapsed entirely. Left in the
-     layout it forced the panel to the game's own 13:9 height, which is far
-     shorter than a demo + caption + button — so the Start button fell off the
-     bottom. Collapsed, the panel simply sizes to the card. The games stay
-     mounted (they only start when `running` flips) so nothing re-initialises. */
-  .stage-hidden {
-    display: none;
-  }
-
-  /* ---- First-time rules card ---- */
-  .b-rules {
-    /* In flow, not absolute: the card decides the panel's height instead of
-       being trapped inside it. */
-    display: flex;
-    flex-direction: column;
-    padding: 0.25rem 0.25rem 0.5rem;
-  }
-  .b-rules-card {
-    width: 100%;
-    max-width: 21rem;
-    margin: auto;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 0.5rem;
-    text-align: center;
-  }
-
-  /* Short viewports (landscape phones): demo beside the caption instead of
-     above it, so the whole lesson — including the Start button — fits in
-     ~360px of height without scrolling. */
-  @media (max-height: 560px) {
-    .b-rules-card {
-      max-width: none;
-      flex-direction: row;
-      align-items: center;
-      gap: 1.1rem;
-      text-align: left;
-    }
-    .b-rules-card :global(.demo) {
-      flex: 0 0 auto;
-      width: 8.5rem;
-    }
-    .b-rules-copy {
-      flex: 1;
-      min-width: 0;
-      display: flex;
-      flex-direction: column;
-      align-items: flex-start;
-      gap: 0.45rem;
-    }
-    .b-rules-go {
-      width: 100%;
-    }
-  }
-  .b-rules-title {
-    margin: 0;
-    font-family: var(--font-heading);
-    font-size: var(--fs-heading);
-    font-weight: 800;
-    letter-spacing: 0.12em;
-    color: var(--bcolor);
-    text-shadow: 0 0 12px var(--bcolor);
-  }
-  .b-rules-goal {
-    margin: 0;
-    font-size: var(--fs-label);
-    font-weight: 700;
-    line-height: 1.45;
-    color: var(--color-text-main);
-  }
-  .b-rules-warn {
-    margin: 0.25rem 0 0;
-    padding: 0.45rem 0.6rem;
-    border-radius: var(--r-sm);
-    background: rgba(255, 61, 119, 0.1);
-    border: 1px solid rgba(255, 61, 119, 0.3);
-    font-size: var(--fs-micro);
-    line-height: 1.45;
-    color: #ffb3c9;
-  }
-  .b-rules-go {
-    all: unset;
-    box-sizing: border-box;
-    cursor: pointer;
-    margin-top: 0.4rem;
-    width: 100%;
-    min-height: var(--tap);
-    display: flex;
-    align-items: center;
+    border-radius: 11px;
+    font: 800 14px/1 var(--font-body);
     justify-content: center;
-    border-radius: var(--r-md);
-    background: var(--bcolor);
-    color: #04060f;
-    font-family: var(--font-heading);
-    font-size: var(--fs-label);
-    font-weight: 800;
-    letter-spacing: 0.06em;
-    transition:
-      filter var(--transition-fast),
-      transform var(--transition-fast);
   }
-  .b-rules-go:hover {
-    filter: brightness(1.08);
+  .b-quit {
+    grid-area: quit;
+    color: #ffabbf;
+    background: #42193188;
+    border: 1px solid #873b5b;
+    padding: 10px 13px;
   }
-  .b-rules-go:active {
-    transform: scale(0.98);
+  .b-quit:disabled {
+    opacity: 0.55;
+    cursor: default;
   }
-  .b-rules-foot {
-    margin: 0;
-    font-size: 0.5rem;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    color: var(--color-text-faint);
-  }
-
-  .b-timer {
-    height: 8px;
+  kbd {
+    font-size: 11px;
+    border: 1px solid #915369;
+    padding: 3px;
     border-radius: 4px;
-    background: rgba(255, 255, 255, 0.08);
-    overflow: hidden;
   }
-  .b-timer-fill {
-    height: 100%;
-    background: #ffb84d;
-    box-shadow: 0 0 8px #ffb84d;
-    transition: width 0.1s linear;
+  .breach-panel :global(button:focus-visible) {
+    outline: 2px solid white;
+    outline-offset: 2px;
   }
-  .b-timer-fill.hot {
-    background: #ff3d3d;
-    box-shadow: 0 0 10px #ff3d3d;
+  button:active {
+    filter: brightness(0.82);
   }
-
-  .b-shield {
-    position: relative;
-    height: 12px;
-    border-radius: 4px;
-    background: rgba(54, 230, 255, 0.1);
-    overflow: hidden;
-  }
-  .b-shield-fill {
-    height: 100%;
-    background: #36e6ff;
-    transition: width 0.2s linear;
-  }
-  .b-shield-label {
-    position: absolute;
-    inset: 0;
-    font-family: var(--font-mono);
-    font-size: 0.48rem;
-    line-height: 12px;
-    text-align: center;
-    color: #04222c;
-    font-weight: 700;
-  }
-
+  .b-rules,
   .b-stage {
     position: relative;
+    min-width: 0;
+    min-height: 0;
+    background: radial-gradient(ellipse at center, #1023437a, transparent 80%), #040d20;
+    border: 1px solid #253955;
+    border-radius: 13px;
   }
-
-  .b-splash {
-    position: absolute;
-    inset: 0;
-    z-index: 5;
-    display: flex;
+  .b-rules {
+    display: grid;
+    grid-template-columns: 38% 1fr;
+    gap: 16px;
+    align-items: center;
+    padding: 22px;
+  }
+  .b-rules .demo {
+    min-width: 0;
+  }
+  .instructions {
+    display: grid;
+    gap: 13px;
+  }
+  h3 {
+    font: 810 19px/1.28 var(--font-body);
+    text-wrap: balance;
+  }
+  p,
+  footer {
+    font: 560 14px/1.4 var(--font-body);
+    color: #c3d4eb;
+  }
+  .b-rules-go {
+    background: var(--bcolor);
+    color: #061326;
+    border: 0;
+  }
+  .b-stage {
+    container-type: size;
+    display: grid;
+    place-items: center;
+    height: clamp(256px, calc(var(--room) - 188px), 365px);
+  }
+  .b-stage :global(.cc-wrap),
+  .b-stage :global(.ct-wrap),
+  .b-stage :global(.cr-wrap) {
+    background: transparent;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    aspect-ratio: auto;
+  }
+  .b-stage :global(.cc-wrap) {
+    gap: clamp(4px, 3cqh, 14px);
+    padding: 5px;
+  }
+  .b-stage :global(.cc-status) {
+    font-size: clamp(11px, 4cqh, 14px);
+    letter-spacing: 0.07em;
+  }
+  .b-stage :global(.cc-pads .pad) {
+    width: min(78px, calc((100cqh - 91px) / 3));
+  }
+  .b-stage :global(.cr-board) {
+    --t: min(58px, calc((100cqw - 68px) / 6), calc((100cqh - 29px) / 5));
+  }
+  .b-stage :global(.ct-wrap) {
+    overflow: hidden;
+  }
+  .b-stage :global(.dial) {
+    height: min(78cqh, 78cqw);
+    max-width: none;
+  }
+  .b-stage :global(.gr-wrap) {
     align-items: center;
     justify-content: center;
-    font-family: var(--font-heading);
-    font-size: 1.5rem;
-    letter-spacing: 0.18em;
+    width: 100%;
+    height: 100%;
+  }
+  .b-stage :global(.gr-grid) {
+    width: min(100%, 144cqh);
+    height: auto;
+  }
+  .b-stage :global(.gr-wrap:has(.dpad) .gr-grid) {
+    width: min(100%, calc((100cqh - 176px) * 1.444));
+  }
+  .b-stage :global(.dp) {
+    width: clamp(44px, 12cqh, 56px);
+    height: clamp(44px, 12cqh, 56px);
+  }
+  .b-splash {
+    position: absolute;
+    z-index: 2;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background: #040d20e6;
+    border-radius: inherit;
     color: var(--bcolor);
-    text-shadow: 0 0 14px var(--bcolor);
-    background: rgba(4, 8, 14, 0.55);
-    border-radius: 8px;
+    font: 850 clamp(16px, 4vw, 24px)/1.2 var(--font-heading);
   }
   .b-splash.win {
-    color: #4dff88;
-    text-shadow: 0 0 16px #4dff88;
+    color: #7bffd4;
   }
   .b-splash.fail {
-    color: #ff3d3d;
-    text-shadow: 0 0 16px #ff3d3d;
+    color: #ff97ae;
   }
-
-  .b-flash {
-    position: absolute;
-    left: 50%;
-    bottom: 6%;
-    transform: translateX(-50%);
-    z-index: 5;
-    font-family: var(--font-mono);
-    font-size: 0.68rem;
-    letter-spacing: 0.1em;
-    color: #ffd75e;
-    text-shadow: 0 0 8px rgba(255, 215, 94, 0.8);
-    background: rgba(4, 8, 14, 0.8);
-    padding: 0.3rem 0.7rem;
-    border-radius: 6px;
-    white-space: nowrap;
-  }
-
-  .b-foot {
-    font-family: var(--font-mono);
-    /* Was 0.5rem (8px) — the only place the rules were ever stated, in type
-       too small to read mid-breach. Still a reminder, now a legible one. */
-    font-size: var(--fs-micro);
-    letter-spacing: 0.08em;
-    line-height: 1.4;
+  footer {
     text-align: center;
-    color: rgba(255, 255, 255, 0.55);
+    text-wrap: balance;
   }
-
-  @media (prefers-reduced-motion: reduce) {
-    .oc {
-      animation: none;
+  footer.notice {
+    color: var(--bcolor);
+    font-weight: 800;
+  }
+  @media (max-width: 540px) and (orientation: portrait) {
+    .breach-panel {
+      padding: 12px;
+      gap: 11px;
+      border-radius: 16px;
+    }
+    header {
+      grid-template-areas: 'title quit' 'limits quit' 'timer shield';
+      grid-template-columns: 1fr auto;
+      gap: 7px;
+      font-size: 12px;
+    }
+    .b-name,
+    .limits,
+    .b-shield {
+      font-size: 11px;
+    }
+    h2 {
+      font-size: 16px;
+    }
+    .b-quit {
+      justify-self: end;
+      font-size: 13px;
+      padding-inline: 10px;
+    }
+    .timer,
+    .b-shield {
+      gap: 4px;
+      min-width: 0;
+      align-self: end;
+    }
+    .timer {
+      font-size: 17px;
+    }
+    .b-shield {
+      min-width: 102px;
+    }
+    .b-rules {
+      grid-template-columns: 1fr;
+      gap: 12px;
+      padding: 15px;
+    }
+    .demo {
+      width: min(100%, 18vh);
+      margin: auto;
+    }
+    .instructions {
+      gap: 10px;
+      text-align: center;
+    }
+    h3 {
+      font-size: 17px;
+    }
+    footer,
+    p {
+      font-size: 13px;
+    }
+    .runner .b-stage {
+      height: clamp(314px, calc(var(--room) - 175px), 490px);
+    }
+    .b-stage :global(.cc-pads .pad) {
+      width: min(75px, calc((100cqh - 91px) / 3));
+    }
+    .b-stage :global(.cr-board) {
+      --t: min(52px, calc((100cqw - 56px) / 6));
+    }
+  }
+  @media (orientation: landscape) and (max-height: 560px) {
+    .breach-backdrop {
+      --pad: 8px;
+    }
+    .breach-panel {
+      width: min(100%, 790px);
+      height: min(100%, 424px);
+      grid-template-columns: clamp(140px, 23vw, 190px) minmax(0, 1fr);
+      grid-template-rows: auto 1fr;
+      gap: 10px 13px;
+      padding: 12px;
+      border-radius: 16px;
+    }
+    header {
+      grid-column: 1;
+      grid-row: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+    }
+    .b-name,
+    .limits,
+    .b-shield {
+      font-size: 11px;
+      letter-spacing: 0;
+    }
+    .limits {
+      flex-wrap: wrap;
+      gap: 4px 8px;
+    }
+    h2 {
+      font-size: 16px;
+      line-height: 1.2;
+      text-wrap: balance;
+    }
+    .timer {
+      font-size: 19px;
+    }
+    .b-quit {
+      position: absolute;
+      bottom: 12px;
+      left: 12px;
+      width: clamp(140px, 23vw, 190px);
+      min-height: 44px;
+    }
+    .breach-panel {
+      position: relative;
+    }
+    .b-stage,
+    .b-rules {
+      grid-column: 2;
+      grid-row: 1/3;
+      height: 100%;
+    }
+    .b-rules {
+      padding: 14px;
+      grid-template-columns: 34% 1fr;
+      gap: 12px;
+    }
+    h3 {
+      font-size: 16px;
+      line-height: 1.25;
+    }
+    p {
+      font-size: 13px;
+    }
+    .b-rules-go {
+      font-size: 13px;
+    }
+    .b-stage :global(.gr-wrap) {
+      flex-direction: row;
+      gap: 10px;
+    }
+    .b-stage :global(.gr-grid) {
+      flex: 0 1 auto;
+      max-height: none;
+      width: min(100%, 144cqh);
+    }
+    .b-stage :global(.gr-wrap:has(.dpad) .gr-grid) {
+      width: min(calc(100cqw - 162px), 144cqh);
+    }
+    .b-stage :global(.dp) {
+      width: 45px;
+      height: 45px;
+    }
+    .b-stage :global(.dpad) {
+      gap: 5px;
+    }
+    footer {
+      grid-column: 1;
+      grid-row: 2;
+      text-align: left;
+      align-self: start;
+      font-size: 12px;
+      line-height: 1.25;
+      padding-bottom: 49px;
+    }
+  }
+  @media (max-height: 350px) and (orientation: landscape) {
+    header {
+      gap: 6px;
+    }
+    h2 {
+      font-size: 15px;
+    }
+    .b-name,
+    .limits,
+    .b-shield {
+      font-size: 10px;
+    }
+    .b-stage :global(.cc-wrap) {
+      gap: 6px;
+    }
+    .b-stage :global(.cc-pads .pad) {
+      width: clamp(44px, calc((100cqh - 84px) / 3), 64px);
+    }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .breach-panel {
+      animation: connect 0.16s ease-out;
+    }
+  }
+  @keyframes connect {
+    from {
+      opacity: 0.3;
+      transform: translateY(4px);
     }
   }
 </style>

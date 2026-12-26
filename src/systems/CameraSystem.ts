@@ -1,35 +1,19 @@
+import { getCameraZoom, isMotionReduced } from '../core/SettingsManager';
 import { world } from '../core/world';
 import * as THREE from 'three';
 import { getCurrentLevel } from '../core/LevelData';
 
-/**
- * Screen shake was removed deliberately: the whole-view offset made enemies
- * appear to vibrate and read as low FPS. Impact feedback lives in hit
- * flashes, knockback, the damage vignette, and haptics instead. addTrauma is
- * kept as a no-op so combat call sites don't need to change.
- */
-export function addTrauma(_amount: number) {
-  /* intentionally empty — see note above */
+// A fixed pitch and a short, damped lead keep the horizon stable. Scale the
+// playfield to the shorter side. Phones in landscape need a closer camera to
+// keep a fighter readable, portrait needs extra room on either side.
+export function arenaCameraHeight(width: number, height: number) {
+  const aspect = width / Math.max(1, height);
+  if (aspect < 1) return Math.min(56, Math.max(43, 26 / Math.max(0.1, aspect)));
+  return Math.min(43, Math.max(35, 26 + 0.021 * height));
 }
 
-// Camera rig: fixed top-down offset, smoothed focus point with velocity
-// lookahead so the view leads slightly into the direction of travel.
-// THE PIT: desktop height raised 40 → 46 so more of the small arena is on
-// screen at once (same FOV — no distortion change).
-const BASE_CAMERA_HEIGHT = 46;
-const BASE_CAMERA_DISTANCE = 15;
-// Velocity lookahead: leads the view into the direction of travel. This is the
-// ONLY camera term that scales with velocity, and velocity is the only thing
-// that differs between desktop (clean WASD unit vectors) and mobile (an analog
-// thumb that never holds a steady vector). On the mobile rig the camera is a
-// far, narrow-fov (35°) TELEPHOTO follow-cam — height 65, distance 26 — so any
-// wobble in the lookahead is hugely magnified on screen, and distant props (a
-// crate across the arena) swing the hardest. That is the "whole map shakes,
-// only when I move" symptom. Desktop's close rig + clean input never shows it.
-// So mobile gets almost no lookahead (the far cam already reveals plenty ahead);
-// desktop keeps the full lead where it reads well and can't wobble.
 const LOOKAHEAD_DESKTOP = 0.35; // seconds of velocity to lead by
-const LOOKAHEAD_MOBILE = 0.06; // near-zero: kills the telephoto amplification
+const LOOKAHEAD_MOBILE = 0.06;
 const MAX_LOOK = 2.0; // hard cap on the lookahead offset (units) — safety clamp
 const FOLLOW_DAMPING = 6.0; // higher = tighter follow
 const LOOK_DAMPING = 4.0; // how fast the smoothed lookahead eases to velocity
@@ -78,12 +62,12 @@ export function CameraSystem(dt: number, camera: THREE.Camera) {
   const player = world.with('isLocalPlayer', 'transform').first;
   if (!player || !player.transform) return;
 
-  const isMobile =
-    typeof window !== 'undefined' &&
-    (window.innerWidth < 768 || 'ontouchstart' in window || navigator.maxTouchPoints > 0);
-  const cameraHeight = isMobile ? 65 : BASE_CAMERA_HEIGHT;
-  const cameraDistance = isMobile ? 26 : BASE_CAMERA_DISTANCE;
-  const lookahead = isMobile ? LOOKAHEAD_MOBILE : LOOKAHEAD_DESKTOP;
+  const browser = typeof window !== 'undefined';
+  const isTouch = browser && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
+  const cameraHeight =
+    (browser ? arenaCameraHeight(window.innerWidth, window.innerHeight) : 43) / getCameraZoom();
+  const cameraDistance = cameraHeight * 0.35;
+  const lookahead = isMotionReduced() ? 0 : isTouch ? LOOKAHEAD_MOBILE : LOOKAHEAD_DESKTOP;
 
   // Ease the lookahead toward the current velocity instead of snapping to it,
   // so per-frame joystick noise can't shake the camera target.
@@ -113,17 +97,16 @@ export function CameraSystem(dt: number, camera: THREE.Camera) {
   // window shape; if the whole arena fits, the clamp collapses to 0 (pin center).
   const persp = camera as THREE.PerspectiveCamera;
   if (persp.isPerspectiveCamera) {
-    const half = getCurrentLevel().mapWidth / 2;
-    const vExtent = cameraHeight * Math.tan(((persp.fov / 2) * Math.PI) / 180);
-    const hExtent = vExtent * persp.aspect;
-    // Publish the visible half-extents for edge spawning. The +tilt term matches
-    // the clampZ bias below (the camera sits +z of focus, so more far-side ground
-    // is on screen); spawning must clear the FARTHEST visible edge.
-    _viewHalfX = hExtent;
-    _viewHalfZ = vExtent + cameraDistance * 0.45;
-    const clampX = Math.max(0, half + CLAMP_MARGIN - hExtent);
-    // The tilt (camera sits +z of focus) shows extra far-side ground; bias for it
-    const clampZ = Math.max(0, half + CLAMP_MARGIN - vExtent - cameraDistance * 0.45);
+    const level = getCurrentLevel();
+    const tan = Math.tan((persp.fov * Math.PI) / 360);
+    const distance = Math.hypot(cameraHeight, cameraDistance);
+    // Intersect the far corners of the tilted camera frustum with the deck.
+    // These include the full visible spawn area at any zoom or orientation.
+    const far = distance / (1 - (tan * cameraDistance) / cameraHeight);
+    _viewHalfX = far * tan * persp.aspect;
+    _viewHalfZ = (far * tan * distance) / cameraHeight;
+    const clampX = Math.max(0, level.mapWidth / 2 + CLAMP_MARGIN - _viewHalfX);
+    const clampZ = Math.max(0, level.mapHeight / 2 + CLAMP_MARGIN - _viewHalfZ);
     _desired.x = Math.max(-clampX, Math.min(clampX, _desired.x));
     _desired.z = Math.max(-clampZ, Math.min(clampZ, _desired.z));
   }
@@ -142,55 +125,4 @@ export function CameraSystem(dt: number, camera: THREE.Camera) {
 
   // Look at the focus point to keep the view centered
   camera.lookAt(_focus.x, 0, _focus.z);
-
-  frameDebug(dt, _focus, _look, player.velocity);
-}
-
-// --- ?fdebug ON-SCREEN FRAME DIAGNOSTIC (temporary) -------------------------
-// Add ?fdebug to the URL to overlay live numbers, readable on a phone while the
-// shake happens: dt (frame time), camera-target jump per frame (the actual
-// visible shake — spikes here == the view lurching), lookahead offset, and
-// input velocity. It reports the PEAK of each over a ~0.4s window so transient
-// spikes are catchable in a screenshot. Costs nothing when the flag is absent.
-const _fdOn =
-  typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('fdebug');
-let _fdEl: HTMLDivElement | null = null;
-let _fdPrevX = 0;
-let _fdPrevZ = 0;
-let _fdAcc = 0;
-let _fdMaxDt = 0;
-let _fdMaxJump = 0;
-let _fdMaxLook = 0;
-let _fdMaxVel = 0;
-function frameDebug(
-  dt: number,
-  focus: THREE.Vector3,
-  look: THREE.Vector3,
-  vel?: THREE.Vector3,
-): void {
-  if (!_fdOn) return;
-  const jump = Math.hypot(focus.x - _fdPrevX, focus.z - _fdPrevZ); // camera-target move this frame
-  _fdPrevX = focus.x;
-  _fdPrevZ = focus.z;
-  _fdMaxDt = Math.max(_fdMaxDt, dt * 1000);
-  _fdMaxJump = Math.max(_fdMaxJump, jump);
-  _fdMaxLook = Math.max(_fdMaxLook, Math.hypot(look.x, look.z));
-  _fdMaxVel = Math.max(_fdMaxVel, vel ? Math.hypot(vel.x, vel.z) : 0);
-  _fdAcc += dt;
-  if (_fdAcc < 0.4) return;
-  _fdAcc = 0;
-  if (!_fdEl) {
-    _fdEl = document.createElement('div');
-    _fdEl.style.cssText =
-      'position:fixed;top:8px;left:8px;z-index:99999;background:rgba(0,0,0,.8);' +
-      'color:#0f0;font:12px/1.4 monospace;padding:6px 8px;border-radius:4px;' +
-      'pointer-events:none;white-space:pre;';
-    document.body.appendChild(_fdEl);
-  }
-  _fdEl.textContent =
-    `dt peak   ${_fdMaxDt.toFixed(1)} ms\n` +
-    `cam jump  ${_fdMaxJump.toFixed(3)} u/frame\n` +
-    `lookahead ${_fdMaxLook.toFixed(3)} u\n` +
-    `velocity  ${_fdMaxVel.toFixed(2)} u/s`;
-  _fdMaxDt = _fdMaxJump = _fdMaxLook = _fdMaxVel = 0;
 }

@@ -16,94 +16,51 @@ import {
 
 import { uiState } from '../core/UIState.svelte.ts';
 
-//MainMenu, settingsModal, pauseModal are now handled by Svelte
-// const mobilePauseBtn = document.getElementById('mobile-pause-btn');
+import { controlsEnabled, resetInput } from './InputSystem';
 
-// --- INITIALIZATION ---
-/**
- * Initialize the main menu system: load settings, wire up event listeners,
- * and attach state-change handlers.
- */
-export function initMainMenuSystem(): void {
-  // Load settings and apply to UI
-  const settings = loadSettings();
-  applySettingsToGame(settings);
-
-  // Setup event listeners
-  setupMenuListeners();
-  setupSettingsListeners();
-  setupPauseListeners();
-  setupKeyboardListeners();
-
-  // Listen to settings changes
-  onSettingsChange(applySettingsToGame);
-
-  // Listen to state changes
-  onStateChange(handleStateChange);
-
-  // Initial state check
-  handleStateChange(getGameState(), 'MENU');
-}
-
-// --- STATE CHANGE HANDLER ---
-function handleStateChange(newState: GameStateType, _oldState: GameStateType): void {
-  // Sync to Svelte UIState
+function handleStateChange(newState: GameStateType) {
   uiState.gameState = newState;
-
-  // Handle music based on state
-  if (newState === 'PLAYING' && getSettings().musicEnabled) {
-    resumeMusic();
-  }
-
-  // Cue + intensity are owned by MusicDirector (menu bed, run groove, boss,
-  // breach, victory). Here we only handle the pause muffle.
-
-  // Muffle (don't stop) the soundtrack while paused.
+  resetInput();
+  if (newState === 'PLAYING' && getSettings().musicEnabled) resumeMusic();
   setMusicDucked(newState === 'PAUSED');
 }
 
-// --- MENU LISTENERS ---
-function setupMenuListeners(): void {
-  // Handled in Svelte now
+function handlePause(e: KeyboardEvent) {
+  if (
+    e.defaultPrevented ||
+    e.repeat ||
+    e.ctrlKey ||
+    e.altKey ||
+    e.metaKey ||
+    (e.code !== 'Escape' && e.code !== 'KeyP')
+  )
+    return;
+  if (
+    e.target instanceof HTMLElement &&
+    e.target.closest('input,textarea,select,[contenteditable=true]')
+  )
+    return;
+  if (
+    uiState.dive ||
+    uiState.breach ||
+    uiState.showHowTo ||
+    uiState.showSettings ||
+    uiState.networkRecovery
+  )
+    return;
+  if (getGameState() === 'PAUSED') setGameState('PLAYING');
+  else if (controlsEnabled()) setGameState('PAUSED');
+  else return;
+  e.preventDefault();
 }
 
-// --- SETTINGS LISTENERS ---
-function setupSettingsListeners(): void {
-  // Handled in Svelte now
+function initMainMenuSystem() {
+  applySettingsToGame(loadSettings());
+  window.addEventListener('keydown', handlePause);
+  onSettingsChange(applySettingsToGame);
+  onStateChange(handleStateChange);
+  handleStateChange(getGameState());
 }
-
-// --- PAUSE LISTENERS ---
-function setupPauseListeners(): void {
-  // Handled in Svelte now
-}
-
-// --- KEYBOARD LISTENERS ---
-function setupKeyboardListeners(): void {
-  window.addEventListener('keydown', (e) => {
-    if (e.code === 'Escape') {
-      // A breach dive owns ESC during its session (BreachDiveSystem binds its
-      // own abort handler). Don't toggle pause on top of it.
-      if (uiState.dive) return;
-      const state = getGameState();
-
-      // Close settings if open
-      if (uiState.showSettings) {
-        uiState.showSettings = false;
-        return;
-      }
-
-      // Toggle pause
-      if (state === 'PLAYING') {
-        setGameState('PAUSED');
-      } else if (state === 'PAUSED') {
-        setGameState('PLAYING');
-      }
-    }
-  });
-}
-
-// --- HELPERS (LEGACY - REMOVED) ---
-// openSettings, closeSettings, applySettingsToUI are now handled by Svelte
 
 function applySettingsToGame(settings: GameSettings): void {
   // Apply volume settings
@@ -111,6 +68,9 @@ function applySettingsToGame(settings: GameSettings): void {
   setMusicGain(settings.musicVolume / 100);
   setSFXGain(settings.sfxVolume / 100);
   setMusicUserEnabled(settings.musicEnabled);
+
+  document.documentElement.toggleAttribute('data-reduce-motion', settings.reduceMotion);
+  document.documentElement.toggleAttribute('data-reduce-flashes', settings.reduceFlashes);
 
   // Apply control layout
   document.body.classList.toggle('inverted-controls', settings.invertControls);
@@ -133,7 +93,7 @@ export function updateFPS(currentTime: number): void {
   frameCount++;
 
   if (currentTime - lastFpsUpdate >= 1000) {
-    uiState.fps = frameCount;
+    uiState.fps = Math.round((1000 * frameCount) / (currentTime - lastFpsUpdate));
     frameCount = 0;
     lastFpsUpdate = currentTime;
   }

@@ -1,0 +1,34 @@
+body,
+main,
+.scene {
+  margin: 0;
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+main {
+  background:
+    radial-gradient(ellipse 38% 53% at var(--x) var(--y), #114079, transparent),
+    radial-gradient(ellipse 78% 57% at 20% 99%, #912775 1%, #3c155b 42%, transparent 82%),
+    radial-gradient(ellipse 74% 48% at 69% 0%, #202760, transparent),
+    linear-gradient(135deg, #0c1440, #040a21 31%, #121e50 81%, #321455);
+}
+.hull {
+  filter: drop-shadow(0 6px 0 #040e2d) drop-shadow(0 2px 16px #000430);
+}
+.glow {
+  filter: drop-shadow(0 0 12px #39cfff);
+}
+.shard {
+  filter: drop-shadow(0 0 8px #fa1767b3);
+}
+header {
+  position: absolute;
+  transform: translate(-50%, -50%);
+}
+header h1 {
+  filter: drop-shadow(0 0.055em 0 #040d29) drop-shadow(0 0.13em 0.17em #020522);
+}

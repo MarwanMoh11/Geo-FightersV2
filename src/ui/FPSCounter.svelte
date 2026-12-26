@@ -1,131 +1,95 @@
 <script lang="ts">
-  import { uiState } from '../core/UIState.svelte.ts';
   import { untrack } from 'svelte';
+  import { uiState } from '../core/UIState.svelte';
 
-  const maxHistory = 80;
-  let fpsHistory = $state<number[]>([]);
-
-  // Reactively track uiState.fps, but untrack history updates to avoid infinite loops
-  $effect(() => {
-    const currentFps = uiState.fps;
-    untrack(() => {
-      fpsHistory = [...fpsHistory, currentFps].slice(-maxHistory);
-    });
+  const limit = 45;
+  let visible = $derived(uiState.showFps && uiState.gameState === 'PLAYING');
+  let samples = $state.raw<number[]>([]);
+  let average = $derived(
+    samples.length ? Math.round(samples.reduce((sum, n) => sum + n, 0) / samples.length) : 0,
+  );
+  let points = $derived.by(() => {
+    const ceiling = Math.max(60, ...samples);
+    return samples
+      .map(
+        (fps, i) =>
+          (i + limit - samples.length) * 2 + ',' + (22 - Math.round((fps / ceiling) * 20)),
+      )
+      .join(' ');
   });
 
-  // Derived stats
-  const averageFps = $derived(
-    fpsHistory.length > 0
-      ? Math.round(fpsHistory.reduce((a, b) => a + b, 0) / fpsHistory.length)
-      : 0,
-  );
-
-  const pointsString = $derived(
-    fpsHistory
-      .map((fps, i) => {
-        const x = (i / (maxHistory - 1)) * 100;
-        const clampedFps = Math.max(0, Math.min(90, fps));
-        const y = 40 - (clampedFps / 90) * 35; // Leave 5px padding on top
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(' '),
-  );
+  // Sample once a second even at a steady frame rate. Recording only *changes*
+  // undercounts stable stretches and skews the average toward dropped frames.
+  $effect(() => {
+    if (!visible) return;
+    samples = [untrack(() => uiState.fps)];
+    const timer = setInterval(() => {
+      samples = [...samples.slice(1 - limit), uiState.fps];
+    }, 1000);
+    return () => clearInterval(timer);
+  });
 </script>
 
-{#if uiState.showFps}
-  <div class="fps-container glass">
+{#if visible}
+  <div class="fps-container tnum">
     <div class="stats-text">
-      <span class="fps-value">{uiState.fps} FPS</span>
-      <span class="avg-label">AVG: {averageFps}</span>
+      <strong class:slow={uiState.fps < 30}>{uiState.fps} FPS</strong>
+      <span>Avg {average}</span>
     </div>
-    <div class="graph-wrapper">
-      <svg class="graph-svg" viewBox="0 0 100 40" preserveAspectRatio="none">
-        <!-- Grid lines -->
-        <line
-          x1="0"
-          y1="10"
-          x2="100"
-          y2="10"
-          stroke="rgba(0, 255, 136, 0.15)"
-          stroke-width="0.5"
-          stroke-dasharray="2,2"
-        />
-        <line
-          x1="0"
-          y1="20"
-          x2="100"
-          y2="20"
-          stroke="rgba(0, 255, 136, 0.15)"
-          stroke-width="0.5"
-          stroke-dasharray="2,2"
-        />
-        <line
-          x1="0"
-          y1="30"
-          x2="100"
-          y2="30"
-          stroke="rgba(0, 255, 136, 0.15)"
-          stroke-width="0.5"
-          stroke-dasharray="2,2"
-        />
-
-        <!-- Plot line -->
-        {#if pointsString}
-          <polyline points={pointsString} fill="none" stroke="#00ff88" stroke-width="1.5" />
-        {/if}
+    {#if samples.length >= 2}
+      <svg class="graph" viewBox="0 0 88 24" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M0 12H88 M0 22H88" stroke="#4d6481" stroke-width="0.5" stroke-dasharray="2 2" />
+        <polyline {points} fill="none" stroke="#50ecc4" stroke-width="1.3" />
       </svg>
-    </div>
+    {/if}
   </div>
 {/if}
 
 <style>
   .fps-container {
     position: fixed;
-    left: calc(var(--safe-left) + 10px);
-    bottom: calc(var(--safe-bottom) + 10px);
-    width: 124px;
-    padding: 7px;
-    border-radius: var(--r-sm);
-    border: 1px solid rgba(56, 245, 168, 0.22);
-    background: var(--glass-bg-solid) !important;
-    backdrop-filter: blur(8px);
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    pointer-events: auto;
-    z-index: 9999;
-    box-shadow: var(--glass-shadow);
+    bottom: calc(var(--safe-bottom) + 0.5rem);
+    left: var(--hud-left);
+    width: 8.25rem;
+    padding: 0.4rem 0.55rem;
+    background: var(--hud-surface);
+    border: var(--hud-border);
+    border-radius: 0.52rem;
+    pointer-events: none;
+    z-index: var(--z-hud);
+    color: #c2d5ed;
+    font: 600 0.7rem/1.25 var(--font-mono);
   }
-
+  :global(body.inverted-controls) .fps-container {
+    right: var(--hud-right);
+    left: auto;
+  }
   .stats-text {
     display: flex;
     justify-content: space-between;
-    align-items: center;
-    font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums;
-    font-size: 10px;
-    letter-spacing: 0.05em;
+    gap: 0.45rem;
   }
-
-  .fps-value {
-    color: var(--color-accent);
-    font-weight: bold;
+  strong {
+    color: #75efc6;
   }
-
-  .avg-label {
-    color: #888;
+  strong.slow {
+    color: #ffcb76;
   }
-
-  .graph-wrapper {
-    height: 30px;
-    background: rgba(0, 0, 0, 0.2);
-    border-radius: 4px;
-    overflow: hidden;
-    border: 1px solid rgba(255, 255, 255, 0.05);
-  }
-
-  .graph-svg {
+  .graph {
+    display: block;
     width: 100%;
-    height: 100%;
+    height: 1.5rem;
+    margin-top: 0.22rem;
+  }
+  @media (max-width: 900px), (max-height: 595px), (pointer: coarse) {
+    .fps-container {
+      width: auto;
+      padding: 0.2rem 0.34rem;
+      bottom: calc(var(--safe-bottom) + 0.25rem);
+    }
+    .graph,
+    .stats-text span {
+      display: none;
+    }
   }
 </style>

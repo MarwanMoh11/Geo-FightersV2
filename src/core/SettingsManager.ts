@@ -1,7 +1,13 @@
+import type { UpgradeAssist } from './upgradeAssist';
 // --- SETTINGS MANAGER ---
 // Centralized settings with localStorage persistence
 
+import { readRecord, savedNumber, writeLocal } from './storage';
+
+export type ScoreSharing = 'off' | 'anonymous' | 'named';
+
 export interface GameSettings {
+  scoreSharing: ScoreSharing;
   // Audio
   masterVolume: number; // 0-100
   musicVolume: number; // 0-100
@@ -9,21 +15,24 @@ export interface GameSettings {
   musicEnabled: boolean;
 
   // Display
-  screenShake: boolean;
+  reduceMotion: boolean;
+  reduceFlashes: boolean;
+  upgradeAssist: UpgradeAssist;
+  cameraZoom: number;
   showFps: boolean;
   qualityLevel: 'auto' | 'low' | 'medium' | 'high';
-  fpsLimit: 0 | 30 | 60; // 0 = uncapped (display refresh); 60 default saves battery
+  fpsLimit: 0 | 30 | 60; // 0 = uncapped (display refresh); 60 saves battery
 
   // Gameplay
-  autoAimStrength: number; // 0-100
   showDamageNumbers: boolean;
   joystickSensitivity: number; // 25-150
-  invertControls: boolean; // false = Joystick Right, true = Joystick Left
+  invertControls: boolean; // Put the action buttons on the left. Steering starts anywhere.
 }
 
 const STORAGE_KEY = 'geofighters_settings';
 
 const DEFAULT_SETTINGS: GameSettings = {
+  scoreSharing: 'anonymous',
   // Audio
   masterVolume: 80,
   musicVolume: 60,
@@ -31,7 +40,10 @@ const DEFAULT_SETTINGS: GameSettings = {
   musicEnabled: true,
 
   // Display
-  screenShake: true,
+  reduceMotion: false,
+  reduceFlashes: false,
+  upgradeAssist: 'manual',
+  cameraZoom: 100,
   showFps: false,
   // 'auto', not 'high'. detectTier() already reads cores/memory and picks a
   // sensible starting profile, but nothing reached it: every fresh player was
@@ -44,7 +56,6 @@ const DEFAULT_SETTINGS: GameSettings = {
   fpsLimit: 0,
 
   // Gameplay
-  autoAimStrength: 50,
   showDamageNumbers: true,
   joystickSensitivity: 100,
   invertControls: false,
@@ -61,19 +72,41 @@ const listeners: SettingsListener[] = [];
  * Load settings from localStorage
  */
 export function loadSettings(): GameSettings {
-  try {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    if (stored) {
-      const parsed = JSON.parse(stored);
-      // Merge with defaults to ensure all keys exist
-      settings = { ...DEFAULT_SETTINGS, ...parsed };
-    } else {
-      settings = { ...DEFAULT_SETTINGS };
-    }
-  } catch (e) {
-    console.warn('[Settings] Failed to load settings, using defaults:', e);
-    settings = { ...DEFAULT_SETTINGS };
+  const saved = readRecord(STORAGE_KEY);
+  settings = { ...DEFAULT_SETTINGS };
+  for (const key of ['masterVolume', 'musicVolume', 'sfxVolume'] as const) {
+    settings[key] = savedNumber(saved[key], settings[key], 0, 100);
   }
+  settings.cameraZoom = savedNumber(saved.cameraZoom, settings.cameraZoom, 85, 120);
+  settings.joystickSensitivity = savedNumber(
+    saved.joystickSensitivity,
+    settings.joystickSensitivity,
+    25,
+    150,
+  );
+  for (const key of [
+    'musicEnabled',
+    'reduceMotion',
+    'reduceFlashes',
+    'showFps',
+    'showDamageNumbers',
+    'invertControls',
+  ] as const) {
+    const value = saved[key];
+    if (typeof value === 'boolean') settings[key] = value;
+  }
+  const { qualityLevel, fpsLimit, upgradeAssist, scoreSharing } = saved;
+  if (scoreSharing === 'off' || scoreSharing === 'named') settings.scoreSharing = scoreSharing;
+  if (upgradeAssist === 'owned' || upgradeAssist === 'all') settings.upgradeAssist = upgradeAssist;
+  if (
+    qualityLevel === 'auto' ||
+    qualityLevel === 'low' ||
+    qualityLevel === 'medium' ||
+    qualityLevel === 'high'
+  ) {
+    settings.qualityLevel = qualityLevel;
+  }
+  if (fpsLimit === 0 || fpsLimit === 30 || fpsLimit === 60) settings.fpsLimit = fpsLimit;
   return settings;
 }
 
@@ -81,11 +114,7 @@ export function loadSettings(): GameSettings {
  * Save settings to localStorage
  */
 export function saveSettings(): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
-  } catch (e) {
-    console.warn('[Settings] Failed to save settings:', e);
-  }
+  writeLocal(STORAGE_KEY, JSON.stringify(settings));
 }
 
 /**
@@ -117,7 +146,8 @@ export function updateSettings(updates: Partial<GameSettings>): void {
  * Reset all settings to defaults
  */
 export function resetSettings(): void {
-  settings = { ...DEFAULT_SETTINGS };
+  // A graphics or audio reset should never opt a pilot back into sharing.
+  settings = { ...DEFAULT_SETTINGS, scoreSharing: settings.scoreSharing };
   saveSettings();
   notifyListeners();
 }
@@ -162,8 +192,21 @@ export function isMusicEnabled(): boolean {
   return settings.musicEnabled;
 }
 
-export function isScreenShakeEnabled(): boolean {
-  return settings.screenShake;
+const reducedMotion =
+  typeof window !== 'undefined'
+    ? window.matchMedia?.('(prefers-reduced-motion: reduce)')
+    : undefined;
+export function isMotionReduced() {
+  return settings.reduceMotion || !!reducedMotion?.matches;
+}
+export function areFlashesReduced() {
+  return settings.reduceFlashes;
+}
+export function getUpgradeAssist() {
+  return settings.upgradeAssist;
+}
+export function getCameraZoom() {
+  return settings.cameraZoom / 100;
 }
 
 export function shouldShowFps(): boolean {
@@ -171,6 +214,9 @@ export function shouldShowFps(): boolean {
 }
 
 /** Frame cap in fps; 0 = uncapped. Read per-frame — no cloning. */
+export function getQualityLevel() {
+  return settings.qualityLevel;
+}
 export function getFpsLimit(): number {
   return settings.fpsLimit;
 }

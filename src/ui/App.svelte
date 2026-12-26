@@ -1,16 +1,16 @@
 <script lang="ts">
+  import ArenaCues from './ArenaCues.svelte';
   import HUD from './HUD.svelte';
   import Inventory from './Inventory.svelte';
   import MainMenu from './MainMenu.svelte';
   import SettingsModal from './modals/SettingsModal.svelte';
   import PauseModal from './modals/PauseModal.svelte';
   import UpgradeModal from './modals/UpgradeModal.svelte';
-  import GameOverModal from './modals/GameOverModal.svelte';
+  import RunOutcome from './RunOutcome.svelte';
   import SecondChanceModal from './modals/SecondChanceModal.svelte';
   import GrimoireModal from './modals/GrimoireModal.svelte';
   import ProtocolModal from './modals/ProtocolModal.svelte';
   import ChestCeremonyModal from './modals/ChestCeremonyModal.svelte';
-  import VictoryChoiceModal from './modals/VictoryChoiceModal.svelte';
   import ExploitUnlockModal from './modals/ExploitUnlockModal.svelte';
   import RecordsModal from './modals/RecordsModal.svelte';
   import MobileControls from './MobileControls.svelte';
@@ -22,6 +22,7 @@
   import Toast from './Toast.svelte';
   import BreachOverlay from './BreachOverlay.svelte';
   import DiveHUD from './DiveHUD.svelte';
+  import { resetRun } from '../core/runReset';
   import { uiState } from '../core/UIState.svelte.ts';
 </script>
 
@@ -33,6 +34,7 @@
        unrelated HUDs on top of each other. MobileControls stays: the dive
        reads the same virtual joystick. -->
   {#if !uiState.dive}
+    <ArenaCues />
     <HUD />
     <Inventory />
   {/if}
@@ -55,11 +57,27 @@
   <SettingsModal />
   <UpgradeModal />
   <SecondChanceModal />
-  <GameOverModal />
   <GrimoireModal />
-  <ProtocolModal />
+  {#if !uiState.showOnboarding}
+    <ProtocolModal />
+  {/if}
+  {#if uiState.isMultiplayer && uiState.networkRecovery && (uiState.gameState === 'PLAYING' || uiState.gameState === 'PAUSED')}
+    <div class="recovery" role="alert">
+      <div class="recovery-body">
+        <strong>{uiState.networkRecovery}</strong>
+        <span
+          >Room {uiState.roomCode} · {uiState.rejoinSeconds > 0
+            ? `Seat held for ${uiState.rejoinSeconds}s`
+            : 'Your seat is reserved'}</span
+        >
+        <button class="ui-btn ghost" onclick={() => resetRun()}>Leave party</button>
+      </div>
+    </div>
+  {/if}
   <ChestCeremonyModal />
-  <VictoryChoiceModal />
+  {#if uiState.showVictoryChoice || uiState.gameState === 'GAME_OVER'}
+    <RunOutcome />
+  {/if}
   <ExploitUnlockModal />
   <RecordsModal />
 
@@ -78,6 +96,31 @@
 </div>
 
 <style>
+  .recovery {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    z-index: 10001;
+    pointer-events: auto;
+    background: rgba(3, 7, 21, 0.78);
+    text-align: center;
+    padding: 1rem;
+  }
+  .recovery-body {
+    display: grid;
+    gap: 1rem;
+    justify-items: center;
+    color: #e7f8ff;
+    border: 1px solid #246184;
+    border-radius: 18px;
+    padding: 1.5rem;
+    background: #0b1429;
+  }
+  .recovery-body span {
+    color: #b8cce4;
+    font-size: 0.9rem;
+  }
   .game-ui {
     position: fixed;
     top: 0;

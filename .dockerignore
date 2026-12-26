@@ -1,0 +1,12 @@
+*
+!package.json
+!package-lock.json
+!server.js
+!server/
+!server/*.js
+!server/site/
+!server/site/**
+!shared/
+!shared/*.js
+!LICENSE
+!Dockerfile

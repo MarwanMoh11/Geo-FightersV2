@@ -2,7 +2,7 @@
   // GRID RUNNER — pilot a packet through a braided circuit maze: timer,
   // sequence-locked gates, BFS antivirus chasers, optional fog. Touch-first:
   // swipe to step, hold the on-screen D-pad to run; WASD/arrows on desktop.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
 
   interface Props {
     sec: number;
@@ -16,17 +16,9 @@
     fail: () => void;
     flash: (msg: string) => void;
   }
-  let {
-    sec,
-    overclock,
-    mercy,
-    running,
-    variant,
-    coach = false,
-    win,
-    fail,
-    flash,
-  }: Props = $props();
+  let { running, coach = false, win, fail, flash, ...rules }: Props = $props();
+  // Each breach mounts a fresh game. Keep its rules fixed as the shell changes phase.
+  const { sec, overclock, mercy, variant } = untrack(() => ({ ...rules }));
 
   const COLS = 13;
   const ROWS = 9;
@@ -129,6 +121,7 @@
   }
 
   const ARROWS = ['↑', '↓', '←', '→'];
+  const ARROW_NAMES = ['Up', 'Down', 'Left', 'Right'];
   function randomSeq(len: number): string[] {
     return Array.from({ length: len }, () => ARROWS[Math.floor(Math.random() * 4)]);
   }
@@ -321,6 +314,7 @@
   }
 
   function onKeyDown(e: KeyboardEvent): void {
+    if (!running || done || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
     const d = dirFromKey(e.code);
     if (!d) return;
     e.preventDefault();
@@ -518,7 +512,7 @@
 
     {#if activeGate !== null}
       <div class="gate-panel">
-        <div class="gp-title">FIREWALL GATE — ENTER SEQUENCE</div>
+        <div class="gp-title">REPEAT THE ARROWS</div>
         <div class="gp-seq">
           {#each gates[activeGate].seq as a, i (i)}
             <span
@@ -529,11 +523,11 @@
           {/each}
         </div>
         <div class="gp-pads">
-          {#each ARROWS as a (a)}
-            <button onpointerdown={() => gateInput(a)}>{a}</button>
+          {#each ARROWS as a, i (a)}
+            <button aria-label={ARROW_NAMES[i]} onclick={() => gateInput(a)}>{a}</button>
           {/each}
         </div>
-        <button class="gp-back" onpointerdown={() => (activeGate = null)}>STEP BACK</button>
+        <button class="gp-back" onclick={() => (activeGate = null)}>STEP BACK</button>
       </div>
     {/if}
   </div>
@@ -544,24 +538,28 @@
            finger rolling off the button no longer cancels the run. -->
       <button
         class="dp up"
+        aria-label="Move up"
         onpointerdown={(e) => padPress(e, -1, 0, '↑')}
         onpointerup={padRelease}
         onpointercancel={padRelease}>▲</button
       >
       <button
         class="dp left"
+        aria-label="Move left"
         onpointerdown={(e) => padPress(e, 0, -1, '←')}
         onpointerup={padRelease}
         onpointercancel={padRelease}>◀</button
       >
       <button
         class="dp right"
+        aria-label="Move right"
         onpointerdown={(e) => padPress(e, 0, 1, '→')}
         onpointerup={padRelease}
         onpointercancel={padRelease}>▶</button
       >
       <button
         class="dp down"
+        aria-label="Move down"
         onpointerdown={(e) => padPress(e, 1, 0, '↓')}
         onpointerup={padRelease}
         onpointercancel={padRelease}>▼</button
@@ -717,8 +715,8 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: clamp(0.3rem, 2.2vh, 0.6rem);
-    padding: 0.4rem;
+    gap: 3px;
+    padding: 3px;
     background: rgba(4, 8, 14, 0.9);
     border-radius: 8px;
     overflow: auto;
@@ -726,8 +724,9 @@
   }
   .gp-title {
     font-family: var(--font-mono);
-    font-size: 0.62rem;
-    letter-spacing: 0.14em;
+    font-size: 11px;
+    line-height: 1.1;
+    letter-spacing: 0.08em;
     color: #ffaa00;
   }
   .gp-seq {
@@ -766,7 +765,7 @@
   }
   .gp-pads {
     display: flex;
-    gap: 0.5rem;
+    gap: 4px;
   }
   /* These are the only tappable things on the panel, so they hold the 44px
      floor even when everything around them has shrunk. */

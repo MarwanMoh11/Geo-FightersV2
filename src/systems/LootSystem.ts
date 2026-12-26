@@ -5,9 +5,10 @@
  * 1. Magnet attraction toward player
  * 2. Screen-bound despawning with XP banking
  * 3. Tiered visuals (color/size based on value)
- * 4. Bank delivery when threshold reached (500+ XP)
+ * 4. Capped pools pay banked XP directly to the lowest-level living pilot
  */
-import { world } from '../core/world';
+import { world, type Entity } from '../core/world';
+import { publishInstances } from '../core/instances';
 import * as THREE from 'three';
 import { triggerLevelUp } from './UpgradeSystem';
 import { playCollect, playLevelUp } from '../core/audio';
@@ -16,18 +17,19 @@ import { corruptionXp } from '../core/corruption';
 import { growthMultiplier } from '../core/ShopRegistry';
 import {
   bankXP,
+  MAX_ACTIVE_XP,
+  xpToAdvance,
   XP_DESPAWN_RADIUS_SQ,
-  shouldDeliverBankedXP,
-  withdrawAllXP,
+  getBufferedXP,
+  withdrawXP,
+  XP_BANK_INSTALLMENT,
 } from '../core/XPManager';
-import { spawnXP } from '../core/factories';
-import { dlog } from '../core/debug';
 
 // --- PRECOMPUTED CONSTANTS ---
 const MAGNET_RADIUS_SQ = 5.0 * 5.0;
 
 let xpInstancedMesh: THREE.InstancedMesh | null = null;
-const MAX_XP_INSTANCES = 500;
+const MAX_XP_INSTANCES = MAX_ACTIVE_XP;
 const xpGeo = new THREE.BoxGeometry(1, 1, 1);
 const xpBaseMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
 
@@ -42,7 +44,7 @@ const STREAK_WINDOW = 1.0; // seconds between pickups to keep the streak
 let collectStreak = 0;
 let lastCollectTime = -Infinity;
 
-const _activePlayers: any[] = [];
+const _activePlayers: Entity[] = [];
 
 // Clock for client-side gem spin in LootRenderSystem
 let lootRenderLast = performance.now();
@@ -55,53 +57,110 @@ const tempQuaternion = new THREE.Quaternion();
 const tempMatrix = new THREE.Matrix4();
 const tempColor = new THREE.Color();
 
-/**
- * Per-frame loot simulation tick: magnetically attract XP shards, collect them
- * on contact, apply XP to players, trigger level-ups, and bank XP that
- * despawns too far away.
- *
- * @param {number} dt - delta time since last frame in seconds
- * @param {THREE.Scene} scene - the Three.js scene for bank delivery spawns
- */
+function xpMultiplier(p: Entity) {
+  return (
+    corruptionXp(uiState.corruption) *
+    growthMultiplier(p.isLocalPlayer ? uiState.permanentUpgrades : (p.shopRanks ?? {}))
+  );
+}
+
+export function awardXP(p: Entity, value: number) {
+  if (!Number.isFinite(value) || value <= 0 || p.away || !p.health || p.health.current <= 0) return;
+  // A ten percent boost pays the same on ten single shards as on a
+  // ten-point drop. Preserve the remainder across host changes.
+  const raw = value * xpMultiplier(p) + (p.xpCarry ?? 0);
+  const gain = Math.floor(raw + 1e-8);
+  p.xpCarry = Math.max(0, raw - gain);
+  p.xp = (p.xp ?? 0) + gain;
+  if ((p.ultimateTime ?? 0) <= 0) {
+    const charge = p.isLocalPlayer ? uiState.overloadCharge : (p.overcharge ?? 0);
+    p.overcharge = Math.min(100, charge + (value / (p.xpMax ?? xpToAdvance(1))) * 20);
+    if (p.isLocalPlayer) uiState.overloadCharge = p.overcharge;
+  }
+  if (p.isLocalPlayer) {
+    const now = performance.now() / 1000;
+    collectStreak = now - lastCollectTime < STREAK_WINDOW ? collectStreak + 1 : 0;
+    lastCollectTime = now;
+    playCollect(1 + Math.min(collectStreak, 12) * 0.05);
+  }
+  let gained = 0;
+  if (!p.xpMax || p.xpMax < 1) p.xpMax = xpToAdvance(p.level ?? 1);
+  while (p.xp >= p.xpMax) {
+    p.xp -= p.xpMax;
+    p.level = (p.level ?? 1) + 1;
+    p.xpMax = xpToAdvance(p.level);
+    gained++;
+  }
+  if (!gained) return;
+  p.levelUpFxTimer = 1;
+  if (p.isLocalPlayer) {
+    playLevelUp();
+    for (let i = 0; i < gained; i++) triggerLevelUp();
+  }
+}
+
 export function LootSystem(dt: number, scene: THREE.Scene) {
   if (uiState.magnaPulseTimer > 0) uiState.magnaPulseTimer -= dt;
 
   // Find all alive players using a pre-allocated array to prevent GC allocations
   _activePlayers.length = 0;
   for (const p of world.with('isPlayer', 'position', 'xp', 'xpMax', 'score', 'level', 'stats')) {
-    if (!p.health || p.health.current > 0) {
+    if (!p.away && (!p.health || p.health.current > 0)) {
+      if (!p.isLocalPlayer && p.magnetTimer) p.magnetTimer = Math.max(0, p.magnetTimer - dt);
       _activePlayers.push(p);
     }
   }
   if (_activePlayers.length === 0) return;
 
-  // We still need the local player for bank delivery (only local player handles its own bank spawn)
-  const localPlayer = world.with('isLocalPlayer', 'position').first;
-  if (localPlayer) {
-    const px = localPlayer.position.x;
-    const pz = localPlayer.position.z;
-    if (shouldDeliverBankedXP()) {
-      const bankedAmount = withdrawAllXP();
-      const offsetX = (Math.random() - 0.5) * 4;
-      const offsetZ = (Math.random() - 0.5) * 4;
-      spawnXP(scene, px + offsetX, pz + offsetZ, bankedAmount);
-      dlog(`[XP BANK] Delivered ${bankedAmount} XP`);
+  // Overflow must not depend on a free shard slot. A saturated pool can
+  // persist for minutes. Send at most one level of overflow per tick and
+  // rotate between equally levelled teammates by relative progress.
+  const bank = getBufferedXP();
+  if (bank > 0) {
+    const target = _activePlayers.reduce((best, p) => {
+      const level = p.level ?? 1,
+        other = best.level ?? 1;
+      if (level !== other) return level < other ? p : best;
+      return (p.xp ?? 0) < (best.xp ?? 0) ? p : best;
+    });
+    const cost = target.xpMax ?? xpToAdvance(1);
+    const multiplier = xpMultiplier(target);
+    const remaining = Math.max(
+      1,
+      Math.ceil((cost - (target.xp ?? 0) - (target.xpCarry ?? 0)) / multiplier - 1e-8),
+    );
+    // A low-level pilot can be a single shard away from a draft. Waiting
+    // for a 500-point bank could strand them with no reachable shards.
+    if (bank >= Math.min(XP_BANK_INSTALLMENT, remaining)) {
+      const limit = Math.max(1, Math.floor(cost / multiplier));
+      awardXP(target, withdrawXP(Math.min(XP_BANK_INSTALLMENT, limit)));
     }
   }
-
-  // 1. UPDATE XP SHARDS
+  const damping = Math.pow(FRICTION, dt * 60),
+    pulling = Math.pow(0.92, dt * 60);
   for (const xp of world.with('isXP', 'position', 'velocity', 'xpValue')) {
     // Find closest player to this XP shard
-    let closestPlayer: any = null;
+    let closestPlayer: Entity | undefined;
     let minDistanceSq = Infinity;
+    let vacuum = false;
 
     for (const player of _activePlayers) {
       const dx = player.position.x - xp.position.x;
       const dz = player.position.z - xp.position.z;
       const distSq = dx * dx + dz * dz;
-      if (distSq < minDistanceSq) {
+      const pullingAll =
+        (player.isLocalPlayer ? uiState.magnaPulseTimer : (player.magnetTimer ?? 0)) > 0 ||
+        (player.character === 'byte' && (player.ultimateTime ?? 0) > 0);
+      // A shard within reach is collectable even if a teammate has a magnet.
+      if (
+        distSq < COLLECT_RADIUS_SQ ||
+        (pullingAll && !vacuum) ||
+        (pullingAll === vacuum && distSq < minDistanceSq)
+      ) {
+        vacuum = pullingAll;
         minDistanceSq = distSq;
         closestPlayer = player;
+        if (distSq < COLLECT_RADIUS_SQ) break;
       }
     }
 
@@ -114,10 +173,8 @@ export function LootSystem(dt: number, scene: THREE.Scene) {
     const distSq = minDistanceSq;
 
     // A. DESPAWN CHECK - Bank XP and remove shards too far from closest player
-    if (distSq > XP_DESPAWN_RADIUS_SQ) {
-      if (closestPlayer.isLocalPlayer) {
-        bankXP(xp.xpValue || 0);
-      }
+    if (!vacuum && distSq > XP_DESPAWN_RADIUS_SQ) {
+      bankXP(xp.xpValue || 0);
       despawn(xp, scene);
       continue;
     }
@@ -133,56 +190,7 @@ export function LootSystem(dt: number, scene: THREE.Scene) {
         xp.position.z >= surge.z1 &&
         xp.position.z <= surge.z2;
       if (inSurge && xp.xpValue) xp.xpValue *= 2;
-      if (xp.xpValue && closestPlayer.xp !== undefined && closestPlayer.score !== undefined) {
-        // Corruption pays out more XP the higher the threat level.
-        closestPlayer.xp += Math.ceil(
-          xp.xpValue *
-            corruptionXp(uiState.corruption) *
-            growthMultiplier(uiState.permanentUpgrades),
-        );
-
-        if (!uiState.overloadActive && closestPlayer.isLocalPlayer) {
-          const maxXp = closestPlayer.xpMax || 100;
-          const percent = (xp.xpValue / maxXp) * 100;
-          uiState.overloadCharge = Math.min(100, uiState.overloadCharge + percent * 0.2);
-        }
-
-        closestPlayer.score += 1;
-
-        if (closestPlayer.isLocalPlayer) {
-          // Streak pickups climb in pitch, reset after a quiet second
-          const now = performance.now() / 1000;
-          collectStreak = now - lastCollectTime < STREAK_WINDOW ? collectStreak + 1 : 0;
-          lastCollectTime = now;
-          playCollect(1 + Math.min(collectStreak, 12) * 0.05);
-
-          // Carry overflow instead of zeroing XP, and level up repeatedly so a
-          // big pickup (e.g. an XP-bank delivery) grants every level it earns
-          // rather than one — the extra level-ups queue in triggerLevelUp.
-          let leveledUp = false;
-          while (closestPlayer.xp >= (closestPlayer.xpMax || 100)) {
-            closestPlayer.xp -= closestPlayer.xpMax || 100;
-            closestPlayer.level = (closestPlayer.level || 1) + 1;
-            closestPlayer.xpMax = Math.floor((closestPlayer.xpMax || 100) * 1.2);
-            triggerLevelUp();
-            leveledUp = true;
-          }
-          if (leveledUp) {
-            playLevelUp();
-            closestPlayer.levelUpFxTimer = 1.0; // celebratory rig flourish
-          }
-        } else {
-          // If a remote player collected it, check if they level up (Host-side only)
-          let remoteLeveled = false;
-          while (closestPlayer.xp >= (closestPlayer.xpMax || 100)) {
-            closestPlayer.xp -= closestPlayer.xpMax || 100;
-            closestPlayer.level = (closestPlayer.level || 1) + 1;
-            closestPlayer.xpMax = Math.floor((closestPlayer.xpMax || 100) * 1.2);
-            remoteLeveled = true;
-          }
-          if (remoteLeveled) closestPlayer.levelUpFxTimer = 1.0; // host sees teammate flourish too
-        }
-      }
+      if (xp.xpValue) awardXP(closestPlayer, xp.xpValue);
       despawn(xp, scene);
       continue;
     }
@@ -191,8 +199,7 @@ export function LootSystem(dt: number, scene: THREE.Scene) {
     // MAGNA-PULSE consumable: the radius becomes the whole map for a moment —
     // every gem streaks in at once (the genre's signature dopamine hit).
     const magnetMult = closestPlayer.stats?.magnet || 1.0;
-    const effectiveMagnetRadiusSq =
-      uiState.magnaPulseTimer > 0 ? 1e9 : MAGNET_RADIUS_SQ * magnetMult * magnetMult;
+    const effectiveMagnetRadiusSq = vacuum ? 1e9 : MAGNET_RADIUS_SQ * magnetMult * magnetMult;
 
     if (distSq < effectiveMagnetRadiusSq) {
       const invDist = 1.0 / Math.sqrt(distSq);
@@ -206,11 +213,11 @@ export function LootSystem(dt: number, scene: THREE.Scene) {
 
       xp.velocity.x += nx * force * dt;
       xp.velocity.z += nz * force * dt;
-      xp.velocity.x *= 0.92;
-      xp.velocity.z *= 0.92;
+      xp.velocity.x *= pulling;
+      xp.velocity.z *= pulling;
     } else {
-      xp.velocity.x *= FRICTION;
-      xp.velocity.z *= FRICTION;
+      xp.velocity.x *= damping;
+      xp.velocity.z *= damping;
     }
 
     // D. GRAVITY (Simple bounce)
@@ -287,22 +294,10 @@ export function LootRenderSystem(scene: THREE.Scene): void {
     xpCount++;
   }
 
-  if (xpCount > 0 && xpInstancedMesh) {
-    xpInstancedMesh.count = xpCount;
-    xpInstancedMesh.instanceMatrix.needsUpdate = true;
-    if (xpInstancedMesh.instanceColor) {
-      xpInstancedMesh.instanceColor.needsUpdate = true;
-    }
-    xpInstancedMesh.visible = true;
-  } else {
-    if (xpInstancedMesh) {
-      xpInstancedMesh.count = 0;
-      xpInstancedMesh.visible = false;
-    }
-  }
+  if (xpInstancedMesh) publishInstances(xpInstancedMesh, xpCount);
 }
 
-function despawn(entity: any, scene: THREE.Scene) {
+function despawn(entity: Entity, scene: THREE.Scene) {
   if (entity.transform) scene.remove(entity.transform);
   world.remove(entity);
 }

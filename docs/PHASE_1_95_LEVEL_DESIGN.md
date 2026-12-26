@@ -1,5 +1,7 @@
 # Phase 1.95 — Level Design Doctrine: "The Map Comes To You"
 
+> Historical planning document. See the [release guide](RELEASE.md) for the current build and deployment procedure.
+
 > The final pre-launch content phase. Phase 1.9 built a _place_; this phase
 > makes it a _game_. Everything here exists to fix one measured failure:
 > **casual players never see the content we built.**

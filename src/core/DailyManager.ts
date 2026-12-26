@@ -1,3 +1,4 @@
+import { runScore } from '../../shared/scoring.js';
 /**
  * DailyManager — the daily seeded run + daily quests.
  *
@@ -6,10 +7,14 @@
  * three rotating goals that pay credits, evaluated when a run ends.
  */
 
-import { uiState, showToast } from './UIState.svelte.ts';
+import { uiState } from './UIState.svelte.ts';
 import { CHARACTERS } from './CharacterRegistry';
 import { PROTOCOLS } from './ProtocolRegistry';
-import { recordDailyPlayed, getLifetimeStats } from './ProgressManager';
+import { recordDailyPlayed, depositCredits } from './ProgressManager';
+import { world } from './world';
+import { isEvolvedWeapon } from './WeaponRegistry';
+import { QUEST_POOL, drawQuests, earnedQuests, type QuestDef, type RunSummary } from './quests';
+import { readRecord, savedIds, savedNumber, writeLocal } from './storage';
 
 // --- SEEDED RNG (mulberry32) ---
 function mulberry32(seed: number): () => number {
@@ -65,27 +70,22 @@ interface DailyState {
 const DAILY_KEY = 'geo_daily_state';
 
 function loadDaily(): DailyState {
-  try {
-    const raw = localStorage.getItem(DAILY_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as DailyState;
-      if (parsed.dateKey === todayKey()) return parsed;
-      return { dateKey: todayKey(), attempted: false, score: 0, bestScore: parsed.bestScore || 0 };
-    }
-  } catch {
-    /* fresh */
-  }
-  return { dateKey: todayKey(), attempted: false, score: 0, bestScore: 0 };
+  const saved = readRecord(DAILY_KEY);
+  const dateKey = todayKey();
+  const today = saved.dateKey === dateKey;
+  const score = Math.trunc(savedNumber(saved.score));
+  return {
+    dateKey,
+    attempted: today && (saved.attempted === true || (saved.attempted === undefined && score > 0)),
+    score: today ? score : 0,
+    bestScore: Math.max(score, Math.trunc(savedNumber(saved.bestScore))),
+  };
 }
 
 let daily = loadDaily();
 
 function saveDaily(): void {
-  try {
-    localStorage.setItem(DAILY_KEY, JSON.stringify(daily));
-  } catch {
-    /* best-effort */
-  }
+  writeLocal(DAILY_KEY, JSON.stringify(daily));
 }
 
 export function isDailyAvailable(): boolean {
@@ -98,78 +98,32 @@ export function getDailyState(): DailyState {
   return { ...daily };
 }
 
+let regular: { selectedCharacter: string; corruption: number } | null = null;
+export function resetDailyRun() {
+  if (regular) {
+    uiState.selectedCharacter = regular.selectedCharacter;
+    uiState.corruption = regular.corruption;
+  }
+  regular = null;
+  uiState.lastDailyScore = null;
+  uiState.questRewards = [];
+  uiState.isDailyRun = false;
+}
+
 /** Configure uiState for the daily run. Call right before starting it. */
 export function beginDailyRun(): void {
   const cfg = getDailyConfig();
+  regular ??= { selectedCharacter: uiState.selectedCharacter, corruption: uiState.corruption };
   uiState.selectedCharacter = cfg.characterId;
   uiState.corruption = cfg.corruption;
   uiState.isDailyRun = true;
+  daily = loadDaily();
   daily.attempted = true;
   saveDaily();
   recordDailyPlayed(cfg.dateKey);
 }
 
 // --- DAILY QUESTS ---
-export interface QuestDef {
-  id: string;
-  description: string;
-  reward: number; // credits
-  evaluate: (run: RunSummary) => boolean;
-}
-
-export interface RunSummary {
-  kills: number;
-  time: number;
-  level: number;
-  creditsCollected: number;
-  chestsOpenedThisRun: number;
-  victory: boolean;
-  corruption: number;
-  bestCombo: number;
-}
-
-const QUEST_POOL: QuestDef[] = [
-  {
-    id: 'q_kills_300',
-    description: 'Destroy 300 enemies in one run',
-    reward: 60,
-    evaluate: (r) => r.kills >= 300,
-  },
-  {
-    id: 'q_kills_600',
-    description: 'Destroy 600 enemies in one run',
-    reward: 100,
-    evaluate: (r) => r.kills >= 600,
-  },
-  { id: 'q_time_4', description: 'Survive to 4:00', reward: 50, evaluate: (r) => r.time >= 240 },
-  { id: 'q_time_7', description: 'Survive to 7:00', reward: 90, evaluate: (r) => r.time >= 420 },
-  {
-    id: 'q_level_12',
-    description: 'Reach level 12 in one run',
-    reward: 70,
-    evaluate: (r) => r.level >= 12,
-  },
-  {
-    id: 'q_credits_40',
-    description: 'Collect 40 credits in one run',
-    reward: 60,
-    evaluate: (r) => r.creditsCollected >= 40,
-  },
-  {
-    id: 'q_combo_50',
-    description: 'Hit a ×50 kill combo',
-    reward: 70,
-    evaluate: (r) => r.bestCombo >= 50,
-  },
-  {
-    id: 'q_corrupt_2',
-    description: 'Survive to 3:00 at Corruption 2+',
-    reward: 90,
-    evaluate: (r) => r.time >= 180 && r.corruption >= 2,
-  },
-  { id: 'q_win', description: 'Win a run', reward: 150, evaluate: (r) => r.victory },
-];
-
 interface QuestState {
   dateKey: string;
   questIds: string[];
@@ -181,35 +135,26 @@ const QUESTS_KEY = 'geo_daily_quests';
 function rollQuests(): QuestState {
   const dateKey = todayKey();
   const rng = mulberry32(seedFromDate(dateKey) ^ 0xbeef);
-  const pool = [...QUEST_POOL];
-  const picks: string[] = [];
-  for (let i = 0; i < 3 && pool.length > 0; i++) {
-    picks.push(pool.splice(Math.floor(rng() * pool.length), 1)[0].id);
-  }
-  return { dateKey, questIds: picks, claimed: [] };
+  return { dateKey, questIds: drawQuests(rng), claimed: [] };
 }
 
 function loadQuests(): QuestState {
-  try {
-    const raw = localStorage.getItem(QUESTS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as QuestState;
-      if (parsed.dateKey === todayKey()) return parsed;
-    }
-  } catch {
-    /* fresh */
-  }
-  return rollQuests();
+  const saved = readRecord(QUESTS_KEY);
+  const today = rollQuests();
+  if (saved.dateKey !== today.dateKey) return today;
+  // Keep legitimate picks and claims, backfilling missing quests from today's seed.
+  const kept = savedIds(
+    saved.questIds,
+    QUEST_POOL.map((quest) => quest.id),
+  );
+  const questIds = [...new Set([...kept, ...today.questIds])].slice(0, today.questIds.length);
+  return { dateKey: today.dateKey, questIds, claimed: savedIds(saved.claimed, questIds) };
 }
 
 let quests = loadQuests();
 
 function saveQuests(): void {
-  try {
-    localStorage.setItem(QUESTS_KEY, JSON.stringify(quests));
-  } catch {
-    /* best-effort */
-  }
+  writeLocal(QUESTS_KEY, JSON.stringify(quests));
 }
 
 export function getTodaysQuests(): { def: QuestDef; claimed: boolean }[] {
@@ -220,49 +165,46 @@ export function getTodaysQuests(): { def: QuestDef; claimed: boolean }[] {
     .map((def) => ({ def, claimed: quests.claimed.includes(def.id) }));
 }
 
-/**
- * Evaluate quests + daily score at the end of a run. Wired into
- * GameManager's game-over/victory paths.
- */
-export function onRunEnded(): void {
-  const run: RunSummary = {
+/** Use the pilot's acknowledged inventory. A reconnect can happen after a
+ * chest opens or a dive resolves, before this browser sees the ceremony. */
+export function currentRun(): RunSummary {
+  const me = world.with('isLocalPlayer').first;
+  return {
     kills: uiState.kills,
     time: uiState.gameTime,
     level: uiState.level,
     creditsCollected: uiState.creditsCollected,
-    chestsOpenedThisRun: 0,
+    chestsOpenedThisRun: me?.lastChest ?? 0,
     victory: uiState.isVictory,
     corruption: uiState.corruption,
     bestCombo: uiState.bestCombo,
+    uplinks: uiState.uplinksSecured,
+    rootkits: (me?.exploitSlots ?? []).filter(Boolean).length,
+    evolved: (me?.weaponSlots ?? []).filter((w) => isEvolvedWeapon(w.weaponId)).length,
   };
+}
 
-  // Quests pay instantly on completion.
+export function onRunEnded(): void {
+  const run = currentRun();
   quests = loadQuests();
-  for (const id of quests.questIds) {
-    if (quests.claimed.includes(id)) continue;
-    const def = QUEST_POOL.find((q) => q.id === id);
-    if (def && def.evaluate(run)) {
-      quests.claimed.push(id);
-      uiState.credits += def.reward;
-      try {
-        localStorage.setItem('geo_credits', JSON.stringify(uiState.credits));
-      } catch {
-        /* best-effort */
-      }
-      showToast(`✅ QUEST COMPLETE: ${def.description} (+${def.reward}¢)`);
-    }
+  const earned = earnedQuests(quests.questIds, quests.claimed, run);
+  uiState.questRewards = earned;
+  if (earned.length) {
+    quests.claimed.push(...earned.map((q) => q.id));
+    const total = earned.reduce((sum, q) => sum + q.reward, 0);
+    depositCredits(total);
   }
   saveQuests();
 
   // Daily run score: survival time + kills, with a victory bonus.
   if (uiState.isDailyRun) {
-    const score = Math.round(run.time * 10 + run.kills + (run.victory ? 2000 : 0));
+    const score = runScore(run.time, run.kills, run.victory);
+    uiState.lastDailyScore = score;
     daily = loadDaily();
-    daily.score = score;
+    // Finishing yesterday's run after UTC midnight must not spend today's attempt.
+    if (daily.attempted) daily.score = score;
     if (score > daily.bestScore) daily.bestScore = score;
     saveDaily();
     uiState.isDailyRun = false;
-    const streak = getLifetimeStats().dailyStreak;
-    showToast(`📅 DAILY SCORE: ${score}${streak > 1 ? ` — ${streak}-day streak!` : ''}`);
   }
 }

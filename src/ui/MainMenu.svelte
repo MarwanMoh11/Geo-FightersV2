@@ -1,771 +1,401 @@
 <script lang="ts">
-  import { uiState, showToast, saveLocal } from '../core/UIState.svelte.ts';
-  import {
-    SHOP_TRACKS,
-    SHOP_TRACKS_BY_ID,
-    SHOP_CATEGORY_LABELS,
-    getTrackCost,
-    totalRanksOwned,
-    type ShopCategory,
-    purgeSlots,
-  } from '../core/ShopRegistry';
-  import { getBaseWeapons } from '../core/WeaponRegistry';
-  import { PASSIVES } from '../core/PassiveRegistry';
+  import { tick } from 'svelte';
+  import { chooseSolo, savedSolo } from '../core/soloRun';
+  import { SOLO_KEY } from '../core/soloCheckpoint';
+  import ContinueRun from './menu/ContinueRun.svelte';
+  import { uiState, saveLocal, showToast } from '../core/UIState.svelte';
   import { setGameState } from '../core/GameState';
-  import { resumeAudioContext, playMenuBuy, playMenuClick } from '../core/audio';
-  import {
-    hostRoom,
-    joinRoom,
-    disconnectNetwork,
-    setLobbyState,
-    startPartyGame,
-    getLocalConnectionId,
-  } from '../core/network';
+  import { resumeAudioContext, playMenuClick } from '../core/audio';
   import { promptInstall } from '../core/pwa';
   import { haptics } from '../core/haptics';
   import { CHARACTERS, getCharacter } from '../core/CharacterRegistry';
-  import {
-    CORRUPTION_MAX,
-    corruptionTierName,
-    corruptionHp,
-    corruptionDamage,
-    corruptionSpeed,
-    corruptionXp,
-    corruptionCredits,
-  } from '../core/corruption';
-  import {
-    isCharacterUnlocked,
-    getUnlockCondition,
-    getLifetimeStats,
-  } from '../core/ProgressManager';
+  import { getLifetimeStats, isCharacterUnlocked } from '../core/ProgressManager';
   import {
     getDailyConfig,
-    isDailyAvailable,
     getDailyState,
+    isDailyAvailable,
     beginDailyRun,
   } from '../core/DailyManager';
-  import Modal from './Modal.svelte';
-  import Slider from './controls/Slider.svelte';
+  import Icon from './Icon.svelte';
+  import ArenaSelect from './menu/ArenaSelect.svelte';
+  import ArenaBackdrop from './menu/ArenaBackdrop.svelte';
+  import Hangar from './menu/Hangar.svelte';
+  import FighterRoster from './menu/FighterRoster.svelte';
+  import UpgradeShop from './menu/UpgradeShop.svelte';
+  import PartyLobby from './menu/PartyLobby.svelte';
 
-  /** Which full-screen sub-panel is open. */
-  let panel = $state<'none' | 'roster' | 'shop'>('none');
-  let showMpOptions = $state(false);
-  let roomCodeInput = $state('');
+  let checkpoint = $state.raw<ReturnType<typeof savedSolo>>(null);
+  let newFighter = $state<string>();
+  let panel = $state<'saved' | 'none' | 'roster' | 'shop' | 'party' | 'arena'>('none');
+  let actions = $state<HTMLDivElement>();
+  let coopButton = $state<HTMLButtonElement>();
+  let inParty = $derived(
+    panel === 'party' || uiState.networkStatus !== 'disconnected' || !!uiState.networkError,
+  );
+  let modalOpen = $derived(
+    panel === 'saved' ||
+      panel === 'arena' ||
+      panel === 'roster' ||
+      panel === 'shop' ||
+      uiState.showSettings ||
+      uiState.showRecords ||
+      uiState.showGrimoire ||
+      uiState.showHowTo,
+  );
+  // Making the background inert blurs the trigger before the dialog mounts.
+  // Remember it before rendering so Escape returns to the same action.
+  let trigger: HTMLElement | null = null;
+  $effect.pre(() => {
+    if (modalOpen && actions?.contains(document.activeElement))
+      trigger = document.activeElement as HTMLElement;
+  });
+  $effect(() => {
+    if (!modalOpen && trigger) {
+      trigger.focus({ preventScroll: true });
+      trigger = null;
+    }
+  });
+  // Direct invites can enter this screen without pressing the party button.
+  // Stay here through a failed join so the player can edit the code and retry.
+  $effect(() => {
+    if (
+      uiState.gameState === 'MENU' &&
+      (uiState.networkError || uiState.networkStatus !== 'disconnected')
+    )
+      panel = 'party';
+  });
+  let selected = $derived(getCharacter(uiState.selectedCharacter));
+  let profile = $state(readProfile());
 
-  /* The roster previews a fighter before committing, so a mis-tap can't
-     drop you into a run with the wrong build. `focusedChar` is the preview;
-     `uiState.selectedCharacter` only changes on START RUN. */
-  let focusedChar = $state(uiState.selectedCharacter);
+  const mmss = (seconds: number) =>
+    `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 
-  function buyUpgrade(upId: string) {
-    const up = SHOP_TRACKS_BY_ID[upId];
-    if (!up) return;
-    const currentLvl = uiState.permanentUpgrades[upId] || 0;
-    if (currentLvl >= up.max) return;
+  function readProfile() {
+    return {
+      daily: getDailyState(),
+      config: getDailyConfig(),
+      best: getLifetimeStats().bestTime,
+      unlocked: CHARACTERS.filter((c) => isCharacterUnlocked(c.id)).length,
+    };
+  }
 
-    const cost = getTrackCost(up, currentLvl, totalRanksOwned(uiState.permanentUpgrades));
-    if (cost === null) return;
-    if (uiState.credits < cost) {
-      showToast(`Need ${cost - uiState.credits} more credits`);
+  // Lifetime stats live outside Svelte. Refresh on every return to the menu,
+  // and at the UTC rollover for someone leaving the title open overnight.
+  $effect(() => {
+    if (uiState.gameState !== 'MENU') {
+      panel = 'none';
       return;
     }
-    uiState.credits -= cost;
-    uiState.permanentUpgrades[upId] = currentLvl + 1;
-    saveLocal('geo_credits', JSON.stringify(uiState.credits));
-    saveLocal('geo_permanent_upgrades', JSON.stringify(uiState.permanentUpgrades));
-    playMenuBuy();
-    haptics.reward();
-  }
+    checkpoint = savedSolo();
+    function refreshSlot(event: StorageEvent) {
+      if ((event.key === null || event.key === SOLO_KEY) && panel !== 'saved')
+        checkpoint = savedSolo();
+    }
+    window.addEventListener('storage', refreshSlot);
+    let timer: ReturnType<typeof setTimeout>;
+    function refresh() {
+      profile = readProfile();
+      const midnight = new Date();
+      midnight.setUTCHours(24, 0, 0, 0);
+      timer = setTimeout(refresh, Math.max(1, midnight.getTime() - Date.now()));
+    }
+    refresh();
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('storage', refreshSlot);
+    };
+  });
 
-  async function handleInstall() {
+  function feedback() {
     playMenuClick();
     haptics.select();
-    await promptInstall();
   }
 
-  /* One tap to play: the primary CTA starts a run with the fighter and
-     threat level already chosen. Depth lives behind the roster tile, so
-     the fastest path to gameplay is never gated behind a config screen. */
-  async function handlePlay() {
-    playMenuClick();
-    haptics.select();
-    await startSinglePlayer();
-  }
-
-  function openRoster() {
-    playMenuClick();
-    haptics.select();
-    focusedChar = uiState.selectedCharacter;
-    panel = 'roster';
-  }
-
-  function focusCharacter(charId: string) {
-    playMenuClick();
-    haptics.select();
-    focusedChar = charId;
-  }
-
-  async function confirmRoster() {
-    if (!isCharacterUnlocked(focusedChar)) return;
-    playMenuClick();
-    haptics.select();
-    uiState.selectedCharacter = focusedChar;
-    saveLocal('geo_selected_character', JSON.stringify(focusedChar));
-    panel = 'none';
-    await startSinglePlayer();
-  }
-
-  async function startSinglePlayer() {
-    // The menu now paints before physics finishes loading (see main.ts), so a
-    // run must never start until the engine says it is ready — the level's
-    // collider calls silently no-op without Rapier, which would hand the
-    // player an arena whose walls they walk straight through.
-    if (!uiState.engineReady) return;
-    await resumeAudioContext();
+  function startRun(mode: 'solo' | 'daily' | 'roster', fighter?: string) {
+    if (!uiState.engineReady || uiState.gameState !== 'MENU' || inParty) return;
+    if (mode !== 'daily') {
+      checkpoint = savedSolo();
+      if (checkpoint) {
+        feedback();
+        newFighter = fighter;
+        panel = 'saved';
+        return;
+      }
+    }
+    if (mode === 'daily') {
+      if (!isDailyAvailable()) {
+        profile = readProfile();
+        showToast('Daily run complete. Next challenge at 00:00 UTC.');
+        return;
+      }
+      beginDailyRun();
+    } else if (mode === 'roster' && fighter) {
+      if (!isCharacterUnlocked(fighter)) return;
+      uiState.selectedCharacter = fighter;
+      saveLocal('geo_selected_character', JSON.stringify(fighter));
+    }
+    feedback();
+    void resumeAudioContext();
     uiState.isMultiplayer = false;
     uiState.isHost = false;
     setGameState('PLAYING');
   }
 
-  // --- Corruption dial (0-10 risk/reward, 5 = standard, persisted) ---
-  function setCorruption(next: number) {
-    uiState.corruption = Math.max(0, Math.min(CORRUPTION_MAX, Math.round(next)));
-    saveLocal('geo_corruption_v3', JSON.stringify(uiState.corruption));
-  }
-
-  let corruptionTone = $derived(
-    uiState.corruption > 5 ? 'brutal' : uiState.corruption < 5 ? 'relaxed' : 'standard',
-  );
-
-  // --- Daily run ---
-  const dailyConfig = getDailyConfig();
-  let dailyAvailable = $state(isDailyAvailable());
-  let dailyBest = $state(getDailyState().bestScore);
-
-  async function handleDaily() {
-    if (!dailyAvailable) {
-      showToast(`Daily attempt used — next run in ${hoursToReset()}h. Best: ${dailyBest}`);
+  function decide(resume: boolean) {
+    if (!checkpoint || !chooseSolo(checkpoint.token, resume)) {
+      checkpoint = savedSolo();
+      panel = 'none';
+      showToast('This save has changed. Check the current run and try again.');
       return;
     }
-    playMenuClick();
-    haptics.select();
-    beginDailyRun();
-    dailyAvailable = false;
-    await startSinglePlayer();
+    panel = 'none';
+    checkpoint = null;
+    if (resume) {
+      feedback();
+      void resumeAudioContext();
+    } else startRun(newFighter ? 'roster' : 'solo', newFighter);
   }
 
-  function hoursToReset(): number {
-    const now = new Date();
-    const next = new Date(now);
-    next.setUTCHours(24, 0, 0, 0);
-    return Math.max(1, Math.round((next.getTime() - now.getTime()) / 3600000));
+  function openPanel(next: 'party' | 'roster' | 'shop' | 'arena') {
+    feedback();
+    panel = next;
   }
 
-  function openRecords() {
-    playMenuClick();
-    uiState.showRecords = true;
+  async function closeParty() {
+    panel = 'none';
+    await tick();
+    coopButton?.focus({ preventScroll: true });
   }
 
-  function openHowTo() {
-    playMenuClick();
-    haptics.select();
-    uiState.showHowTo = true;
-  }
+  function onKeyDown(event: KeyboardEvent) {
+    if (
+      uiState.gameState !== 'MENU' ||
+      modalOpen ||
+      inParty ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.defaultPrevented
+    )
+      return;
 
-  async function handleHost() {
-    playMenuClick();
-    await resumeAudioContext();
-    hostRoom();
-  }
-
-  async function handleJoin() {
-    if (!roomCodeInput.trim()) {
-      showToast('Enter a 4-character room code first.');
+    // Enter can start a fresh run without a preparatory click or Tab. Once a
+    // control has focus, leave native Enter/Space activation entirely alone.
+    if (event.key === 'Enter' && event.target === document.body && !event.repeat) {
+      event.preventDefault();
+      startRun('solo');
       return;
     }
-    playMenuClick();
-    await resumeAudioContext();
-    joinRoom(roomCodeInput.trim().toUpperCase());
-  }
-
-  function handleCancelMp() {
-    playMenuClick();
-    disconnectNetwork();
-    showMpOptions = false;
-  }
-
-  // --- Party lobby helpers ---
-  let lobbyMe = $derived(
-    uiState.lobby.players.find((p) => p.connectionId === getLocalConnectionId()),
-  );
-  let allReady = $derived(
-    uiState.lobby.players.length > 0 && uiState.lobby.players.every((p) => p.ready),
-  );
-
-  function toggleReady() {
-    playMenuClick();
-    haptics.select();
-    setLobbyState({ ready: !(lobbyMe?.ready ?? false) });
-  }
-
-  function pickLobbyCharacter(charId: string) {
-    if (!isCharacterUnlocked(charId)) {
-      showToast('🔒 Locked — check Records for the unlock condition');
-      return;
-    }
-    playMenuClick();
-    haptics.select();
-    saveLocal('geo_selected_character', JSON.stringify(charId));
-    setLobbyState({ character: charId });
-  }
-
-  function handleStartParty() {
-    playMenuClick();
-    haptics.select();
-    startPartyGame();
-  }
-
-  async function copyRoomCode() {
-    try {
-      await navigator.clipboard.writeText(uiState.roomCode);
-      showToast('Room code copied — send it to your squad');
-    } catch {
-      showToast(uiState.roomCode);
-    }
-  }
-
-  function saveName() {
-    saveLocal('geo_player_name', uiState.playerName.trim());
-  }
-
-  /** Character color as a CSS hex string for per-card theming. */
-  function charColor(c: number): string {
-    return `#${c.toString(16).padStart(6, '0')}`;
-  }
-
-  /* statPreview entries look like "HP: 120", "SPD: 115%", "Armor: +1".
-     Absolute values get a bar against a 150 ceiling so builds are visually
-     comparable; relative modifiers ("+1", "+25%") stay as plain readouts,
-     because a bar would imply a scale they don't live on. */
-  function parseStat(entry: string) {
-    const [label, raw = ''] = entry.split(':').map((t) => t.trim());
-    const num = parseFloat(raw);
-    const relative = raw.startsWith('+') || raw.startsWith('-');
-    const pct =
-      !relative && Number.isFinite(num) ? Math.max(4, Math.min(100, (num / 150) * 100)) : null;
-    return { label, raw, pct };
-  }
-
-  let focused = $derived(getCharacter(focusedChar));
-  let focusedLocked = $derived(!isCharacterUnlocked(focusedChar));
-  let focusedGate = $derived(focusedLocked ? getUnlockCondition('character', focusedChar) : null);
-  let focusedGatePct = $derived(
-    focusedGate
-      ? Math.floor(Math.min(1, focusedGate.progress(getLifetimeStats()) / focusedGate.target) * 100)
-      : 0,
-  );
-  const SHOP_CATEGORIES: ShopCategory[] = ['power', 'economy', 'agency'];
-
-  // PURGE picker: every item that can be OFFERED as new, so the player can bar
-  // the ones they never want to be shown again.
-  let purgeCandidates = $derived([
-    ...getBaseWeapons().map((w) => ({ id: w.id, name: w.name, kind: 'WEAPON' })),
-    ...Object.values(PASSIVES).map((pa) => ({ id: pa.id, name: pa.name, kind: 'PASSIVE' })),
-  ]);
-  let purgeMax = $derived(purgeSlots(uiState.permanentUpgrades));
-  let purgedCount = $derived(uiState.purgedUpgradeIds.length);
-
-  function togglePurge(id: string) {
-    const list = uiState.purgedUpgradeIds;
-    const at = list.indexOf(id);
-    if (at >= 0) {
-      list.splice(at, 1);
+    if (!event.key.startsWith('Arrow') || !actions) return;
+    const rows = Array.from(actions.querySelectorAll('[data-row]'))
+      .map((row) => Array.from(row.querySelectorAll<HTMLButtonElement>('button:enabled')))
+      .filter((row) => row.length);
+    if (!rows.length) return;
+    const focus = document.activeElement as HTMLButtonElement;
+    let y = rows.findIndex((row) => row.includes(focus));
+    let x = rows[y]?.indexOf(focus) ?? 0;
+    if (y === -1) y = 0;
+    else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      y = (y + (event.key === 'ArrowUp' ? -1 : 1) + rows.length) % rows.length;
+      x = Math.min(x, rows[y].length - 1);
     } else {
-      if (list.length >= purgeMax) {
-        showToast('No blacklist slots left — buy another PURGE rank');
-        return;
-      }
-      list.push(id);
+      x = (x + (event.key === 'ArrowLeft' ? -1 : 1) + rows[y].length) % rows[y].length;
     }
-    saveLocal('geo_purged_upgrades', JSON.stringify(list));
-    playMenuClick();
+    event.preventDefault();
+    rows[y][x].focus();
+    if (focus !== rows[y][x]) playMenuClick();
   }
-
-  let unlockedCount = $derived(CHARACTERS.filter((c) => isCharacterUnlocked(c.id)).length);
-  let selectedName = $derived(getCharacter(uiState.selectedCharacter).name);
 </script>
 
+<svelte:window onkeydown={onKeyDown} />
+
 <div id="main-menu" class:hidden={uiState.gameState !== 'MENU'}>
-  <!-- Ambient drifting glows: transform-only animation, GPU-composited -->
-  <div class="ambient" aria-hidden="true">
-    <div class="glow g1"></div>
-    <div class="glow g2"></div>
-    <div class="grid-floor"></div>
-  </div>
-
-  <div class="menu-viewport menu-scroll">
-    <div class="menu-content">
-      <!-- Status strip: everything persistent at a glance, above the fold -->
-      <div class="status-strip">
-        <span class="ui-chip gold" title="Credits earned across all runs">
-          🪙 <span class="tnum">{uiState.credits}</span>
-        </span>
-        <span class="ui-chip" title="Fighters unlocked">
-          👤 <span class="tnum">{unlockedCount}/{CHARACTERS.length}</span>
-        </span>
-        <span class="spacer"></span>
-        <span class="ui-chip" class:green={dailyAvailable} title="Daily run availability">
-          {dailyAvailable ? '● DAILY READY' : '○ DAILY DONE'}
-        </span>
-      </div>
-
-      <div class="hero-split">
+  {#if uiState.gameState === 'MENU'}
+    <ArenaBackdrop />
+    <div
+      class="menu-viewport menu-scroll"
+      class:party={inParty}
+      class:lobby={uiState.networkStatus === 'in_lobby'}
+      inert={modalOpen}
+    >
+      <div class="menu-content">
         <header class="brand">
-          <h1 class="wordmark">GEO<span class="accent">FIGHTERS</span></h1>
-          <div class="tagline">SURVIVE THE HORDE</div>
+          <h1 aria-label="Geo Fighters">
+            <span class="geo">GEO</span>
+            <span class="fighters">FIGHTERS</span>
+          </h1>
+          <p class="tagline">Survive the horde</p>
+          <div class="hero"><Hangar fighter={selected} /></div>
+          <div class="fighter-name">
+            <span>{selected.name}</span>
+            <span class="weapon">{selected.weaponName}</span>
+          </div>
         </header>
 
-        <div class="menu-actions">
-          {#if !showMpOptions && uiState.networkStatus === 'disconnected'}
-            <button
-              class="play-cta"
-              class:warming={!uiState.engineReady}
-              disabled={!uiState.engineReady}
-              onclick={handlePlay}
-            >
-              <span class="play-glyph" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="20" height="20">
-                  <path d="M8 5.5v13l11-6.5z" fill="currentColor" />
-                </svg>
-              </span>
-              <span class="play-text">
-                <span class="play-label">PLAY</span>
-                <span class="play-sub tnum">
-                  {#if uiState.engineReady}
-                    {selectedName} · CORRUPTION {uiState.corruption}
-                  {:else}
-                    LOADING PHYSICS…
-                  {/if}
-                </span>
-              </span>
-            </button>
+        {#if inParty}
+          <PartyLobby onback={closeParty} />
+        {:else}
+          <div class="menu-actions" bind:this={actions}>
+            <div class="status-strip tnum" data-row>
+              <span class="credits"
+                ><Icon name="coin" />{uiState.credits.toLocaleString('en-US')}
+                <span>credits</span></span
+              >
+              <button
+                class="arena-button"
+                aria-label="Choose arena, {uiState.arenaId === 'data_core'
+                  ? 'Data Core'
+                  : 'The Pit'}"
+                onclick={() => openPanel('arena')}
+                ><Icon name="globe" />{uiState.arenaId === 'data_core'
+                  ? 'Data Core'
+                  : 'The Pit'}<Icon name="chevron" /></button
+              >
+              <span><Icon name="timer" />Best <span>{mmss(profile.best)}</span></span>
+            </div>
 
-            <button class="ui-btn block daily" class:used={!dailyAvailable} onclick={handleDaily}>
-              <span class="daily-dot" class:on={dailyAvailable} aria-hidden="true"></span>
-              <span class="daily-text">
-                <span class="daily-label">Daily Run</span>
-                <span class="daily-sub">
-                  {#if dailyAvailable}
-                    {getCharacter(dailyConfig.characterId).name} · Corruption {dailyConfig.corruption}
-                  {:else}
-                    Best {dailyBest} · resets in {hoursToReset()}h
-                  {/if}
+            <div data-row>
+              <button
+                class="mode play-cta"
+                disabled={!uiState.engineReady}
+                onclick={() => startRun('solo')}
+              >
+                <span class="glyph"><Icon name="play" /></span>
+                <span class="mode-label">
+                  <strong>{checkpoint ? 'Continue' : 'Play'}</strong>
+                  <span
+                    >{uiState.engineReady
+                      ? checkpoint
+                        ? checkpoint.fighter +
+                          ' · ' +
+                          mmss(checkpoint.time) +
+                          ' · Lv ' +
+                          checkpoint.level
+                        : `${selected.name} · Corruption ${uiState.corruption}`
+                      : 'Preparing arena…'}</span
+                  >
                 </span>
-              </span>
-            </button>
+                <span class="stripes" aria-hidden="true"></span>
+              </button>
+            </div>
 
-            <!-- Destination tiles: icon + label, big enough to hit blind -->
-            <div class="tile-grid">
-              <button class="tile" onclick={openRoster}>
-                <span class="tile-icon" aria-hidden="true">🎖️</span>
-                <span class="tile-label">Fighters</span>
-                <span class="tile-meta tnum">{unlockedCount}/{CHARACTERS.length}</span>
+            <div data-row>
+              <button class="mode coop" onclick={() => openPanel('party')} bind:this={coopButton}>
+                <span class="glyph"><Icon name="friends" /></span>
+                <span class="mode-label">
+                  <strong>Play with friends</strong>
+                  <span>Online co-op · 2–4 players</span>
+                </span>
+                <Icon name="chevron" />
+              </button>
+            </div>
+
+            <div data-row>
+              <button
+                class="mode daily"
+                disabled={!uiState.engineReady || profile.daily.attempted}
+                onclick={() => startRun('daily')}
+              >
+                <span class="glyph"><Icon name="daily" /></span>
+                <span class="mode-label">
+                  <strong>{profile.daily.attempted ? 'Daily complete' : 'Daily run'}</strong>
+                  <span>
+                    {#if profile.daily.attempted}
+                      {profile.daily.score} pts · Resets 00:00 UTC
+                    {:else}
+                      {getCharacter(profile.config.characterId).name} · Corruption {profile.config
+                        .corruption}
+                    {/if}
+                  </span>
+                </span>
+                <Icon name={profile.daily.attempted ? 'check' : 'chevron'} />
+              </button>
+            </div>
+
+            <div class="tile-grid" data-row>
+              <button
+                class="tile"
+                onclick={() => openPanel('roster')}
+                aria-label="Fighters, {profile.unlocked} of {CHARACTERS.length} unlocked"
+              >
+                <Icon name="roster" />
+                <span>Fighters</span>
+              </button>
+              <button class="tile" onclick={() => openPanel('shop')}>
+                <Icon name="chip" />
+                <span>Upgrades</span>
               </button>
               <button
                 class="tile"
                 onclick={() => {
-                  playMenuClick();
-                  panel = 'shop';
+                  feedback();
+                  uiState.showRecords = true;
                 }}
               >
-                <span class="tile-icon" aria-hidden="true">🛠️</span>
-                <span class="tile-label">Upgrades</span>
-                <span class="tile-meta tnum">🪙 {uiState.credits}</span>
-              </button>
-              <button class="tile" onclick={openRecords}>
-                <span class="tile-icon" aria-hidden="true">🏆</span>
-                <span class="tile-label">Records</span>
+                <Icon name="trophy" />
+                <span>Records</span>
               </button>
               <button
                 class="tile"
                 onclick={() => {
-                  playMenuClick();
+                  feedback();
                   uiState.showGrimoire = true;
                 }}
               >
-                <span class="tile-icon" aria-hidden="true">📖</span>
-                <span class="tile-label">Evolutions</span>
+                <Icon name="tree" />
+                <span>Evolutions</span>
               </button>
             </div>
 
-            <button
-              class="ui-btn block coop"
-              onclick={() => {
-                playMenuClick();
-                showMpOptions = true;
-              }}
-            >
-              <span aria-hidden="true">🌐</span> Play with friends
-            </button>
-
-            <div class="quiet-row">
-              <button class="ui-btn quiet" onclick={openHowTo}>How to play</button>
+            <div class="utilities" data-row>
               <button
-                class="ui-btn quiet"
                 onclick={() => {
-                  playMenuClick();
-                  uiState.showSettings = true;
-                }}>Settings</button
+                  feedback();
+                  uiState.showHowTo = true;
+                }}
               >
-              {#if uiState.canInstall}
-                <button class="ui-btn quiet install" onclick={handleInstall}>Install</button>
-              {/if}
-            </div>
-          {:else if showMpOptions && uiState.networkStatus === 'disconnected'}
-            <div class="mp-panel">
-              <p class="mp-hint">
-                Host a lobby and share the code, or join a friend's with theirs.
-              </p>
-
-              <label class="ui-field">
-                <span class="eyebrow">Call sign</span>
-                <input
-                  type="text"
-                  maxlength="12"
-                  placeholder="PLAYER"
-                  class="ui-input centered"
-                  bind:value={uiState.playerName}
-                  oninput={saveName}
-                />
-              </label>
-
-              <button class="ui-btn primary lg block" onclick={handleHost}>Host a lobby</button>
-
-              <div class="join-row">
-                <input
-                  type="text"
-                  maxlength="4"
-                  placeholder="CODE"
-                  class="ui-input code-input tnum"
-                  aria-label="Room code"
-                  bind:value={roomCodeInput}
-                />
-                <button class="ui-btn join" onclick={handleJoin}>Join</button>
-              </div>
-
-              <details class="advanced">
-                <summary>Advanced</summary>
-                <label class="ui-field">
-                  <span class="eyebrow">Signaling beacon</span>
-                  <input
-                    type="text"
-                    placeholder="auto"
-                    class="ui-input server-input"
-                    bind:value={uiState.customServerUrl}
-                    oninput={() => saveLocal('geo_server_url', uiState.customServerUrl)}
-                  />
-                </label>
-              </details>
-
-              <button class="ui-btn ghost block" onclick={handleCancelMp}>Back</button>
-            </div>
-          {:else if uiState.networkStatus === 'connecting'}
-            <div class="status-panel">
-              <div class="spinner"></div>
-              <p class="status-heading">Connecting</p>
-              <p class="status-detail">Pinging beacon…</p>
-              <button class="ui-btn ghost danger block" onclick={handleCancelMp}>Abort</button>
-            </div>
-          {:else if uiState.networkStatus === 'in_lobby'}
-            <!-- PARTY LOBBY: roster, ready-up, character pick, host start -->
-            <div class="lobby-panel">
-              <button class="code-box" onclick={copyRoomCode} title="Copy room code">
-                <span class="eyebrow">Room code</span>
-                <span class="lobby-code tnum">{uiState.roomCode}</span>
-                <span class="copy-hint">TAP TO COPY · SHARE WITH FRIENDS</span>
+                <Icon name="help" />How to play
               </button>
-
-              <div class="lobby-roster">
-                {#each uiState.lobby.players as p (p.connectionId)}
-                  {@const ch = getCharacter(p.character)}
-                  <div
-                    class="lobby-row"
-                    class:ready={p.ready}
-                    style="--char-color: {charColor(ch.color)}"
-                  >
-                    <span class="lobby-char">{ch.icon}</span>
-                    <span class="lobby-name">
-                      {p.name}{#if p.isHost}<span class="host-tag">HOST</span>{/if}
-                    </span>
-                    <span class="lobby-ready">{p.ready ? '✓ READY' : '· · ·'}</span>
-                  </div>
-                {/each}
-                {#each Array(Math.max(0, 4 - uiState.lobby.players.length)) as _, i (i)}
-                  <div class="lobby-row empty"><span class="lobby-name">Open slot</span></div>
-                {/each}
-              </div>
-
-              <!-- Own character pick (unlocked roster only) -->
-              <div class="lobby-chars">
-                {#each CHARACTERS as char (char.id)}
-                  {@const locked = !isCharacterUnlocked(char.id)}
-                  <button
-                    class="lobby-char-btn"
-                    class:selected={lobbyMe?.character === char.id}
-                    class:locked
-                    title={locked ? 'Locked' : char.name}
-                    aria-label={locked ? 'Locked fighter' : char.name}
-                    style={locked ? undefined : `--char-color: ${charColor(char.color)}`}
-                    onclick={() => pickLobbyCharacter(char.id)}
-                  >
-                    {locked ? '🔒' : char.icon}
-                  </button>
-                {/each}
-              </div>
-
-              {#if uiState.isHost}
+              <button
+                onclick={() => {
+                  feedback();
+                  uiState.showSettings = true;
+                }}
+              >
+                <Icon name="settings" />Settings
+              </button>
+              {#if uiState.canInstall}
                 <button
-                  class="ui-btn primary lg block"
-                  disabled={!allReady || uiState.lobby.players.length < 2}
-                  onclick={handleStartParty}
+                  onclick={() => {
+                    feedback();
+                    void promptInstall();
+                  }}
                 >
-                  {uiState.lobby.players.length < 2
-                    ? 'Waiting for teammates…'
-                    : allReady
-                      ? `Start run · ${uiState.lobby.players.length} ready`
-                      : 'Waiting for ready-up…'}
-                </button>
-              {:else}
-                <button
-                  class="ui-btn lg block"
-                  class:primary={!lobbyMe?.ready}
-                  onclick={toggleReady}
-                >
-                  {lobbyMe?.ready ? 'Cancel ready' : 'Ready up'}
+                  <Icon name="download" />Install
                 </button>
               {/if}
-
-              <button class="ui-btn ghost danger block" onclick={handleCancelMp}>Leave party</button
-              >
             </div>
-          {/if}
-        </div>
-      </div>
-
-      <footer class="menu-footer">
-        <span class="online">● ONLINE</span>
-        <span class="version tnum">v{__APP_VERSION__}</span>
-      </footer>
-    </div>
-  </div>
-
-  <!-- ============================ ROSTER ============================ -->
-  {#if panel === 'roster'}
-    <Modal
-      eyebrow="Deployment"
-      title="Choose your fighter"
-      subtitle="Each fighter changes your starting weapon and stat identity."
-      size="lg"
-      tone="cyan"
-      onclose={() => (panel = 'none')}
-    >
-      {#snippet readout()}
-        <span class="ui-chip cyan tnum">{unlockedCount}/{CHARACTERS.length}</span>
-      {/snippet}
-
-      <!-- Featured card: the fighter you're about to take in -->
-      <div
-        class="feature"
-        class:locked={focusedLocked}
-        style="--char-color: {charColor(focused.color)}"
-      >
-        <div class="feature-head">
-          <div class="feature-avatar">{focusedLocked ? '🔒' : focused.icon}</div>
-          <div class="feature-id">
-            <h3 class="feature-name">{focusedLocked ? 'LOCKED' : focused.name}</h3>
-            <p class="feature-weapon">{focusedLocked ? '???' : focused.weaponName}</p>
-          </div>
-        </div>
-
-        {#if focusedLocked}
-          <p class="feature-desc">{focusedGate?.description ?? 'Keep playing to unlock.'}</p>
-          <div class="gate">
-            <div class="ui-meter">
-              <div class="ui-meter-fill gate-fill" style="width: {focusedGatePct}%"></div>
-            </div>
-            <span class="gate-pct tnum">{focusedGatePct}%</span>
-          </div>
-        {:else}
-          <p class="feature-desc">{focused.description}</p>
-          {#if focused.quirk}
-            <p class="feature-quirk"><span aria-hidden="true">★</span> {focused.quirk}</p>
-          {/if}
-          <div class="stat-list">
-            {#each focused.statPreview as entry (entry)}
-              {@const s = parseStat(entry)}
-              <div class="stat">
-                <span class="stat-label">{s.label}</span>
-                {#if s.pct !== null}
-                  <div class="ui-meter stat-track">
-                    <div class="ui-meter-fill stat-fill" style="width: {s.pct}%"></div>
-                  </div>
-                {:else}
-                  <div class="stat-track spacer-track"></div>
-                {/if}
-                <span class="stat-val tnum">{s.raw}</span>
-              </div>
-            {/each}
           </div>
         {/if}
       </div>
-
-      <!-- Thumbnail rail: whole roster, one swipe -->
-      <div class="rail rail-scroll" role="listbox" aria-label="Fighter roster">
-        {#each CHARACTERS as char (char.id)}
-          {@const locked = !isCharacterUnlocked(char.id)}
-          <button
-            class="thumb"
-            class:active={focusedChar === char.id}
-            class:locked
-            role="option"
-            aria-selected={focusedChar === char.id}
-            aria-label={locked ? 'Locked fighter' : char.name}
-            style="--char-color: {charColor(char.color)}"
-            onclick={() => focusCharacter(char.id)}
-          >
-            <span class="thumb-icon">{locked ? '🔒' : char.icon}</span>
-            <span class="thumb-name">{locked ? '???' : char.name}</span>
-          </button>
-        {/each}
-      </div>
-
-      <!-- Threat level -->
-      <div class="corruption tone-{corruptionTone}">
-        <Slider
-          id="corruption-dial"
-          label="Threat level"
-          value={uiState.corruption}
-          min={0}
-          max={CORRUPTION_MAX}
-          display={`${uiState.corruption} · ${corruptionTierName(uiState.corruption)}`}
-          oninput={setCorruption}
-        />
-        <p class="corruption-desc">
-          {#if uiState.corruption === 0}
-            Level zero — the baseline run. Raise the dial for tougher enemies and far richer XP and
-            credit payouts.
-          {:else}
-            +{Math.round((corruptionHp(uiState.corruption) - 1) * 100)}% enemy HP · +{Math.round(
-              (corruptionXp(uiState.corruption) - 1) * 100,
-            )}% XP · +{Math.round((corruptionCredits(uiState.corruption) - 1) * 100)}% credits{#if uiState.corruption > 5}
-              · +{Math.round((corruptionDamage(uiState.corruption) - 1) * 100)}% enemy damage · +{Math.round(
-                (corruptionSpeed(uiState.corruption) - 1) * 100,
-              )}% enemy speed{/if}
-          {/if}
-        </p>
-      </div>
-
-      {#snippet footer()}
-        <button class="ui-btn ghost back" onclick={() => (panel = 'none')}>Back</button>
-        <button class="ui-btn primary lg deploy" disabled={focusedLocked} onclick={confirmRoster}>
-          {focusedLocked ? 'Locked' : `Deploy ${focused.name}`}
-        </button>
-      {/snippet}
-    </Modal>
-  {/if}
-
-  <!-- ============================= SHOP ============================= -->
-  {#if panel === 'shop'}
-    <Modal
-      eyebrow="Permanent"
-      title="Upgrades"
-      subtitle="Bought once with credits, applied to every future run."
-      size="lg"
-      tone="gold"
-      onclose={() => (panel = 'none')}
-    >
-      {#snippet readout()}
-        <span class="ui-chip gold tnum">🪙 {uiState.credits}</span>
-      {/snippet}
-
-      <p class="shop-note">
-        Every purchase raises the surcharge on the next one, whatever you buy — order never matters,
-        but depth does.
-      </p>
-
-      {#each SHOP_CATEGORIES as cat (cat)}
-        <h4 class="shop-cat">{SHOP_CATEGORY_LABELS[cat]}</h4>
-        <div class="shop-grid">
-          {#each SHOP_TRACKS.filter((t) => t.category === cat) as up (up.id)}
-            {@const level = uiState.permanentUpgrades[up.id] || 0}
-            {@const cost = getTrackCost(up, level, totalRanksOwned(uiState.permanentUpgrades))}
-            {@const maxed = level >= up.max}
-            {@const affordable = cost !== null && uiState.credits >= cost}
-            <div class="shop-card" class:maxed class:poor={!maxed && !affordable}>
-              <!-- Progress wash: how far this line is built out -->
-              <div
-                class="shop-progress"
-                style="width: {(level / up.max) * 100}%"
-                aria-hidden="true"
-              ></div>
-              <div class="shop-body">
-                <span class="shop-icon" aria-hidden="true">{up.icon}</span>
-                <div class="shop-text">
-                  <h3 class="shop-name">{up.name}</h3>
-                  <p class="shop-desc">{up.desc}</p>
-                  <div class="shop-level">
-                    <span class="ui-pips">
-                      {#each Array(up.max) as _, i (i)}
-                        <span class="ui-pip" class:on={i < level}></span>
-                      {/each}
-                    </span>
-                    <span class="shop-lv tnum">LV {level}/{up.max}</span>
-                  </div>
-                </div>
-                <button
-                  class="ui-btn buy"
-                  class:can-buy={!maxed && affordable}
-                  disabled={maxed}
-                  onclick={() => buyUpgrade(up.id)}
-                >
-                  {#if maxed}
-                    MAX
-                  {:else}
-                    <span class="tnum">🪙 {cost}</span>
-                  {/if}
-                </button>
-              </div>
-            </div>
-          {/each}
-        </div>
-      {/each}
-
-      {#if purgeMax > 0}
-        <h4 class="shop-cat">BLACKLIST · {purgedCount}/{purgeMax}</h4>
-        <p class="shop-note">
-          Barred items are never offered as new picks in any run. Weapons you already carry can
-          still be levelled.
-        </p>
-        <div class="purge-grid">
-          {#each purgeCandidates as item (item.id)}
-            {@const on = uiState.purgedUpgradeIds.includes(item.id)}
-            <button
-              class="purge-chip"
-              class:on
-              onclick={() => togglePurge(item.id)}
-              title={item.kind}
-            >
-              {on ? '🚫' : ''}
-              {item.name}
-            </button>
-          {/each}
-        </div>
-      {/if}
-
-      {#snippet footer()}
-        <button class="ui-btn primary" onclick={() => (panel = 'none')}>Done</button>
-      {/snippet}
-    </Modal>
+      <span class="version tnum">v{__APP_VERSION__}</span>
+    </div>
+    {#if panel === 'saved' && checkpoint}
+      <ContinueRun
+        slot={checkpoint}
+        onchoose={decide}
+        onclose={() => {
+          checkpoint = savedSolo();
+          panel = 'none';
+        }}
+      />
+    {:else if panel === 'arena'}
+      <ArenaSelect onclose={() => (panel = 'none')} />
+    {:else if panel === 'roster'}
+      <FighterRoster onclose={() => (panel = 'none')} ondeploy={(id) => startRun('roster', id)} />
+    {:else if panel === 'shop'}
+      <UpgradeShop onclose={() => (panel = 'none')} />
+    {/if}
   {/if}
 </div>
 
@@ -774,10 +404,7 @@
     position: fixed;
     inset: 0;
     z-index: var(--z-menu);
-    background:
-      radial-gradient(ellipse 80% 50% at 50% 0%, rgba(54, 230, 255, 0.09), transparent 70%),
-      radial-gradient(ellipse 80% 50% at 50% 100%, rgba(255, 61, 119, 0.07), transparent 70%),
-      var(--color-bg-dark);
+    background: var(--color-bg-dark);
     pointer-events: auto;
   }
 
@@ -785,1176 +412,652 @@
     display: none;
   }
 
-  /* The scroll column. Centring happens with `margin: auto` on the content
-     inside a scrollable flex column, which — unlike `justify-content:center`
-     — still lets you reach the top when the content is taller than the
-     viewport. That combination previously clipped the wordmark and could
-     push Play under the browser toolbar on short screens. */
   .menu-viewport {
-    position: relative;
-    z-index: 1;
-    height: 100%;
-    display: flex;
-    flex-direction: column;
-    padding: var(--pad-top) var(--pad-right) var(--pad-bottom) var(--pad-left);
-    /* The comment above calls this the scroll column, but it never actually
-       scrolled — so on a short phone the content simply ran past the bottom
-       edge and the footer was cut off with no way to reach it. `margin: auto`
-       on .menu-content still centres when there IS room; this only matters
-       when there is not. */
-    overflow-y: auto;
-    overscroll-behavior: contain;
-  }
-
-  .menu-content {
-    width: 100%;
-    max-width: 24rem;
-    margin: auto;
-    display: flex;
-    flex-direction: column;
-    /* Height-aware: six sections at a flat 1.5rem spent 9rem of a 640px phone
-       on gaps alone. Scales with the screen it is actually on. */
-    gap: clamp(0.7rem, 2.4vh, 1.5rem);
-    animation: menu-in 0.6s var(--ease-out-expo) both;
-  }
-
-  @keyframes menu-in {
-    from {
-      opacity: 0;
-      transform: translateY(18px);
-    }
-    to {
-      opacity: 1;
-      transform: translateY(0);
-    }
-  }
-
-  /* ---- Status strip ---- */
-  .status-strip {
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-    flex-wrap: wrap;
-  }
-  .status-strip .spacer {
-    flex: 1;
-  }
-
-  /* ---- Brand ---- */
-  .brand {
-    /* Container context so the wordmark can size itself against the column
-       it actually lives in rather than the viewport — the two diverge hard
-       once the desktop layout splits into brand + actions. */
-    container-type: inline-size;
-    text-align: center;
-  }
-  .wordmark {
-    margin: 0;
-    width: 100%;
-    font-family: var(--font-heading);
-    /* "FIGHTERS" measures ~6.1em wide in Orbitron 800, so a font-size of
-       15cqw always leaves headroom inside the column. Sizing by vw instead
-       let the word overflow (phones) or break mid-word into "FIGHTER / S"
-       (desktop, where the column is far narrower than the window). */
-    /* Sized by the column's width, then capped against viewport HEIGHT — the
-       cap only bites on short screens, where a width-derived wordmark was
-       eating room the buttons needed. */
-    font-size: min(clamp(1.75rem, 13vw, 3.5rem), 9vh);
-    font-size: min(clamp(1.75rem, 15cqw, 3.5rem), 9vh);
-    font-weight: 800;
-    letter-spacing: 0.04em;
-    /* Compensate the trailing letter-spacing so centered text stays centered */
-    text-indent: 0.04em;
-    text-align: center;
-    line-height: 0.92;
-    color: var(--color-text-main);
-    /* Last-resort guard if a fallback font measures much wider than Orbitron */
-    overflow-wrap: anywhere;
-  }
-  .wordmark .accent {
-    display: block;
-    text-indent: 0.04em;
-    color: var(--color-primary);
-    animation: word-glow 3.4s ease-in-out infinite;
-  }
-  @keyframes word-glow {
-    0%,
-    100% {
-      text-shadow: 0 0 8px rgba(54, 230, 255, 0.12);
-    }
-    50% {
-      text-shadow: 0 0 26px rgba(54, 230, 255, 0.42);
-    }
-  }
-  .tagline {
-    margin-top: 0.85rem;
-    font-size: var(--fs-micro);
-    font-weight: 600;
-    letter-spacing: 0.42em;
-    text-indent: 0.42em;
-    color: var(--color-text-dim);
-  }
-  /* Terminal cursor: little arcade wink after the tagline */
-  .tagline::after {
-    content: '_';
-    color: var(--color-primary);
-    animation: cursor-blink 1.2s steps(1) infinite;
-  }
-  @keyframes cursor-blink {
-    50% {
-      opacity: 0;
-    }
-  }
-
-  /* ---- Ambient background ---- */
-  .ambient {
     position: absolute;
     inset: 0;
-    overflow: hidden;
-    pointer-events: none;
+    display: flex;
+    container: menu-space / size;
+    flex-direction: column;
+    padding: var(--pad-top) var(--pad-right) var(--pad-bottom) var(--pad-left);
+    --gap: clamp(10px, 1.65dvh, 18px);
   }
-  .glow {
-    position: absolute;
-    width: 55vmax;
-    height: 55vmax;
-    border-radius: 50%;
-    opacity: 0.07;
-    filter: blur(60px);
-    will-change: transform;
+  .menu-content {
+    position: relative;
+    display: grid;
+    grid-template-columns: 1.22fr 1fr;
+    gap: 7%;
+    align-items: center;
+    width: min(100%, 74rem);
+    margin: auto;
+    flex: none;
   }
-  .g1 {
-    background: radial-gradient(circle, var(--color-primary), transparent 65%);
-    top: -20vmax;
-    left: -12vmax;
-    animation: drift1 26s ease-in-out infinite alternate;
-  }
-  .g2 {
-    background: radial-gradient(circle, #ff3d77, transparent 65%);
-    bottom: -22vmax;
-    right: -14vmax;
-    animation: drift2 32s ease-in-out infinite alternate;
-  }
-  /* Perspective grid floor — sells the cyberspace setting without costing
-     a single draw call on the game canvas. */
-  .grid-floor {
-    position: absolute;
-    left: -25%;
-    right: -25%;
-    bottom: -10%;
-    height: 55%;
-    opacity: 0.16;
-    background-image:
-      linear-gradient(rgba(54, 230, 255, 0.5) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(54, 230, 255, 0.5) 1px, transparent 1px);
-    background-size: 46px 46px;
-    transform: perspective(340px) rotateX(66deg);
-    transform-origin: bottom center;
-    mask-image: linear-gradient(to top, #000 0%, transparent 78%);
-    -webkit-mask-image: linear-gradient(to top, #000 0%, transparent 78%);
-  }
-  @keyframes drift1 {
-    from {
-      transform: translate3d(0, 0, 0) scale(1);
-    }
-    to {
-      transform: translate3d(9vmax, 6vmax, 0) scale(1.15);
-    }
-  }
-  @keyframes drift2 {
-    from {
-      transform: translate3d(0, 0, 0) scale(1.1);
-    }
-    to {
-      transform: translate3d(-8vmax, -5vmax, 0) scale(0.95);
-    }
+  .version {
+    position: fixed;
+    right: var(--pad-right);
+    bottom: var(--pad-bottom);
+    font-size: 0.68rem;
+    color: #8093ae;
   }
 
-  /* ---- Actions ---- */
+  /* The title and fighter scale together, independently of the control text. */
+  .brand {
+    width: 100%;
+    min-width: 0;
+    container-type: inline-size;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    color: white;
+  }
+  h1 {
+    width: max-content;
+    margin: 0;
+    font-family: var(--font-heading);
+    font-weight: 800;
+    font-size: min(13.8cqw, 9dvh);
+    line-height: 0.91;
+    letter-spacing: -0.038em;
+    transform: skewX(-11deg);
+    text-align: left;
+    text-shadow:
+      0 0.056em #3475aa,
+      0 0.115em #0f214b,
+      0 0 0.52em #00a7fc33;
+  }
+  .geo {
+    display: flex;
+    align-items: center;
+    gap: 0.1em;
+    margin-bottom: 0.035em;
+    font-size: 1.13em;
+    color: white;
+  }
+  .geo::after {
+    content: '';
+    flex: 1;
+    height: 0.51em;
+    margin-inline: 0.15em 0;
+    transform: skewX(-19deg);
+    background: linear-gradient(
+      90deg,
+      #30e6ff 0 75%,
+      transparent 75% 78%,
+      #30e6ff 78% 88%,
+      transparent 88% 91%,
+      #30e6ff 91%
+    );
+    box-shadow: 0 0.055em #0c91bf;
+  }
+  .fighters {
+    display: block;
+    color: #4befff;
+    text-shadow:
+      0 0.056em #088cce,
+      0 0.116em #0d285e,
+      0 0 0.52em #00b9ff55;
+  }
+  .tagline,
+  .fighter-name {
+    margin: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-transform: uppercase;
+  }
+  .tagline {
+    margin-top: min(4cqw, 2.5dvh);
+    gap: 1em;
+    color: #b5d9f7;
+    font: 700 clamp(0.68rem, 2.3cqw, 0.95rem)/1.2 var(--font-mono);
+    letter-spacing: 0.38em;
+    text-indent: 0.38em;
+  }
+  .tagline::before,
+  .tagline::after {
+    content: '';
+    height: 2px;
+    width: 3em;
+    transform: skewX(-24deg);
+    background: #4daad880;
+  }
+  .hero {
+    width: 100%;
+    height: min(55cqw, 37dvh);
+    margin: min(2cqw, 1.75dvh) auto;
+  }
+  .fighter-name {
+    gap: 0.8rem;
+    font: 800 clamp(0.8rem, 3cqw, 1.05rem)/1.4 var(--font-heading);
+    letter-spacing: 0.1em;
+    text-shadow:
+      0 1px 4px #03050e,
+      0 0 12px #03050e;
+  }
+  .weapon {
+    font: 500 clamp(0.6rem, 2.1cqw, 0.76rem)/1.2 var(--font-mono);
+    letter-spacing: 0.065em;
+    color: #b9d4f1;
+    padding-left: 0.8rem;
+    border-left: 1px solid #58778b;
+  }
+
   .menu-actions {
     display: flex;
     flex-direction: column;
-    gap: 0.6rem;
+    min-width: 0;
+    gap: var(--gap);
+    font-family: var(--font-body);
+    container-type: inline-size;
   }
-
-  /* The one unmistakable focal point on the screen. */
-  .play-cta {
+  .status-strip {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: clamp(0.68rem, 2.65cqw, 0.825rem);
+    color: #a7bbd6;
+    text-transform: uppercase;
+    font-weight: 700;
+    letter-spacing: 0.065em;
+    margin-bottom: 0.3rem;
+    text-shadow:
+      0 1px 4px #03050e,
+      0 0 10px #03050e;
+  }
+  .status-strip .arena-button {
+    display: flex;
+    align-items: center;
+    gap: 0.32em;
+    position: relative;
+    min-height: 28px;
+    color: #bcefff;
+    font-weight: 800;
+    text-transform: uppercase;
+    padding: 0 0.55em;
+    background: #0a203ae0;
+    border-radius: 8px;
+    border: 1px solid #3a617e;
+    letter-spacing: 0.04em;
+  }
+  .arena-button::before {
+    position: absolute;
+    content: '';
+    inset: -7px -4px;
+  }
+  .status-strip .arena-button:hover {
+    color: white;
+    border-color: #39d4ed;
+    background: #123656;
+  }
+  .status-strip .arena-button :global(svg) {
+    font-size: 1.15em;
+  }
+  @container (max-width:355px) {
+    .status-strip .credits > span {
+      display: none;
+    }
+    .status-strip {
+      letter-spacing: 0.015em;
+      font-size: 0.64rem;
+    }
+    .status-strip .arena-button {
+      gap: 3px;
+    }
+  }
+  .status-strip > span {
+    display: flex;
+    gap: 0.5em;
+    align-items: center;
+  }
+  .status-strip > span > span {
+    color: #e4f1ff;
+  }
+  .status-strip .credits {
+    color: var(--color-gold);
+  }
+  .status-strip :global(svg) {
+    font-size: 1.5em;
+  }
+  button {
     all: unset;
     box-sizing: border-box;
     cursor: pointer;
+    font: inherit;
+    -webkit-tap-highlight-color: transparent;
+    outline-offset: 3px;
+  }
+  button:focus-visible {
+    outline: 2px solid #f1fcff;
+  }
+  button:disabled {
+    cursor: default;
+  }
+  .mode {
+    --accent: #91deff;
+    position: relative;
     display: flex;
+    width: 100%;
     align-items: center;
-    gap: 0.9rem;
-    min-height: 68px;
-    padding: 0.9rem 1.25rem;
-    border-radius: var(--r-lg);
-    background: linear-gradient(135deg, #5ff2ff, var(--color-primary) 55%, #17c7e6);
-    color: #04060f;
+    gap: 4cqw;
+    padding: 0.9rem 5cqw;
+    min-height: clamp(68px, 9.5dvh, 86px);
+    background:
+      linear-gradient(110deg, color-mix(in srgb, var(--accent) 13%, transparent), transparent 68%),
+      #0d142bfa;
+    color: var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 37%, transparent);
+    border-radius: var(--r-md);
     box-shadow:
-      0 10px 34px -12px rgba(54, 230, 255, 0.95),
-      inset 0 1px 0 rgba(255, 255, 255, 0.45);
+      inset 0 1px #fff1,
+      0 6px 20px -5px #02061180;
+    font-size: 1.2rem;
     transition:
-      transform var(--transition-fast),
-      filter var(--transition-fast),
-      box-shadow var(--transition-fast);
+      background-color 0.16s,
+      border-color 0.16s,
+      box-shadow 0.16s;
   }
-  .play-cta:hover {
-    filter: brightness(1.06);
-    transform: translateY(-2px);
-    box-shadow:
-      0 16px 42px -12px rgba(54, 230, 255, 1),
-      inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  .mode:not(:disabled):hover {
+    border-color: var(--accent);
+    background-color: #19213c;
+    box-shadow: 0 0 24px -10px var(--accent);
   }
-  .play-cta:active {
+  .mode:not(:disabled):active,
+  .tile:active {
     transform: scale(0.985);
   }
-  /* Physics is still downloading. Deliberately still reads as the primary CTA
-     — dimmed and inert, not hidden — so the menu does not visibly reflow the
-     moment it becomes ready, and the player's eye is already on the button. */
-  .play-cta.warming {
-    cursor: default;
-    filter: saturate(0.45) brightness(0.72);
-  }
-  .play-cta.warming:hover {
-    filter: saturate(0.45) brightness(0.72);
-    transform: none;
-    box-shadow: none;
-  }
-  .play-cta.warming:active {
-    transform: none;
-  }
-  .play-glyph {
-    flex: 0 0 auto;
-    width: 40px;
-    height: 40px;
+  .glyph {
     display: grid;
     place-items: center;
-    border-radius: 50%;
-    background: rgba(4, 6, 15, 0.16);
+    width: 1.25em;
+    flex: none;
+    font-size: 1.75rem;
   }
-  .play-text {
+  .mode-label {
     display: flex;
-    flex-direction: column;
-    gap: 0.1rem;
+    flex: 1;
     min-width: 0;
-  }
-  .play-label {
-    font-family: var(--font-heading);
-    font-size: 1.35rem;
-    font-weight: 800;
-    letter-spacing: 0.08em;
-    line-height: 1;
-  }
-  .play-sub {
-    font-size: var(--fs-micro);
-    font-weight: 700;
-    letter-spacing: 0.12em;
-    color: rgba(4, 6, 15, 0.66);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  /* ---- Daily ---- */
-  .ui-btn.daily {
-    justify-content: flex-start;
-    gap: 0.7rem;
-    padding: 0.7rem 1rem;
-    border-color: rgba(255, 216, 77, 0.3);
-    background: rgba(255, 216, 77, 0.05);
-  }
-  .ui-btn.daily.used {
-    opacity: 0.6;
-  }
-  .daily-dot {
-    flex: 0 0 auto;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--color-text-faint);
-  }
-  .daily-dot.on {
-    background: var(--color-gold);
-    box-shadow: 0 0 10px var(--color-gold);
-    animation: text-pulse 2s ease-in-out infinite;
-  }
-  @keyframes text-pulse {
-    50% {
-      opacity: 0.5;
-    }
-  }
-  .daily-text {
-    display: flex;
     flex-direction: column;
-    align-items: flex-start;
-    gap: 0.1rem;
-    min-width: 0;
-  }
-  .daily-label {
-    font-size: var(--fs-label);
-    font-weight: 700;
-    color: var(--color-gold);
-  }
-  .daily-sub {
-    font-size: var(--fs-micro);
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    color: var(--color-text-dim);
-  }
-
-  /* ---- Tiles ---- */
-  .tile-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 0.6rem;
-  }
-  .tile {
-    all: unset;
-    box-sizing: border-box;
-    cursor: pointer;
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0.15rem;
-    min-height: 78px;
-    padding: 0.7rem 0.85rem;
-    border-radius: var(--r-md);
-    background: var(--surface-2);
-    border: 1px solid var(--color-border);
-    transition:
-      background var(--transition-fast),
-      border-color var(--transition-fast),
-      transform var(--transition-fast);
-  }
-  .tile:hover {
-    background: var(--surface-3);
-    border-color: var(--color-border-bright);
-    transform: translateY(-2px);
-  }
-  .tile:active {
-    transform: scale(0.98);
-  }
-  .tile-icon {
-    font-size: 1.25rem;
-    line-height: 1.1;
-  }
-  .tile-label {
-    font-size: var(--fs-label);
-    font-weight: 700;
-    color: var(--color-text-main);
-  }
-  .tile-meta {
-    font-size: var(--fs-micro);
-    font-weight: 600;
-    color: var(--color-text-dim);
-  }
-
-  .ui-btn.coop {
-    justify-content: center;
-    gap: 0.5rem;
-  }
-
-  .quiet-row {
-    display: flex;
     gap: 0.25rem;
-    justify-content: center;
-    flex-wrap: wrap;
+    line-height: 1.2;
   }
-  .quiet-row .ui-btn {
-    flex: 1;
-    min-width: 6rem;
-    font-size: var(--fs-caption);
+  .mode-label strong {
+    color: #f5f9ff;
+    font-size: clamp(1rem, 4cqw, 1.22rem);
+    font-weight: 750;
+    letter-spacing: 0.005em;
   }
-  .ui-btn.quiet.install {
-    color: var(--color-accent);
+  .mode-label > span {
+    font: 500 clamp(0.69rem, 2.7cqw, 0.825rem)/1.35 var(--font-mono);
+    color: #b7c6e0;
   }
-
-  /* ---- Multiplayer ---- */
-  .mp-panel {
-    display: flex;
-    flex-direction: column;
-    gap: 0.7rem;
-  }
-  .mp-hint {
-    margin: 0;
-    font-size: var(--fs-caption);
-    line-height: 1.5;
-    color: var(--color-text-dim);
-    text-align: center;
-  }
-  .ui-input.centered {
-    text-align: center;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-  }
-  .join-row {
-    display: flex;
-    gap: 0.5rem;
-  }
-  .code-input {
-    flex: 1;
-    min-width: 0;
-    font-family: var(--font-mono);
-    font-size: 1.1rem;
-    font-weight: 700;
-    color: var(--color-primary);
-    text-align: center;
-    letter-spacing: 0.3em;
-    text-indent: 0.3em;
-    text-transform: uppercase;
-  }
-  .ui-btn.join {
-    flex: 0 0 auto;
-    padding: 0 1.4rem;
-  }
-  .advanced {
-    border-top: 1px solid var(--color-border);
-    padding-top: 0.6rem;
-  }
-  .advanced summary {
-    cursor: pointer;
-    font-size: var(--fs-caption);
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    color: var(--color-text-dim);
-    padding: 0.5rem 0;
-    list-style: none;
-  }
-  .advanced summary::-webkit-details-marker {
-    display: none;
-  }
-  .advanced summary::before {
-    content: '▸ ';
-    color: var(--color-primary);
-  }
-  .advanced[open] summary::before {
-    content: '▾ ';
-  }
-  .server-input {
-    font-family: var(--font-mono);
-    font-size: var(--fs-caption);
-    text-align: center;
-  }
-
-  /* ---- Connection status ---- */
-  .status-panel {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 1rem;
-    padding: 1rem 0;
-  }
-  .status-heading {
-    margin: 0;
-    font-size: var(--fs-heading);
-    font-weight: 700;
-    color: var(--color-text-main);
-  }
-  .status-detail {
-    margin: 0;
-    font-size: var(--fs-caption);
-    letter-spacing: 0.1em;
-    color: var(--color-text-dim);
-  }
-  .status-panel .ui-btn {
-    width: 100%;
-  }
-  .spinner {
-    width: 28px;
-    height: 28px;
-    border: 2px solid rgba(255, 255, 255, 0.12);
-    border-top-color: var(--color-primary);
-    border-radius: 50%;
-    animation: spin 0.9s linear infinite;
-  }
-  @keyframes spin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
-  /* ---- Party lobby ---- */
-  .lobby-panel {
-    display: flex;
-    flex-direction: column;
-    gap: 0.7rem;
-  }
-  .code-box {
-    all: unset;
-    cursor: pointer;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 0.2rem;
-    padding: 0.8rem 1.5rem;
-    background: rgba(54, 230, 255, 0.07);
-    border: 1px solid var(--color-border-bright);
-    border-radius: var(--r-lg);
-    text-align: center;
-    transition: background var(--transition-fast);
-  }
-  .code-box:hover {
-    background: rgba(54, 230, 255, 0.14);
-  }
-  .lobby-code {
-    font-size: 2.1rem;
-    font-weight: 700;
-    line-height: 1.1;
-    letter-spacing: 0.25em;
-    text-indent: 0.25em;
-    color: var(--color-primary);
-  }
-  .copy-hint {
-    font-size: var(--fs-micro);
-    letter-spacing: 0.12em;
-    color: var(--color-text-dim);
-  }
-  .lobby-roster {
-    display: flex;
-    flex-direction: column;
-    gap: 0.35rem;
-  }
-  .lobby-row {
-    display: flex;
-    align-items: center;
-    gap: 0.6rem;
-    min-height: 44px;
-    padding: 0.4rem 0.7rem;
-    border-radius: var(--r-md);
-    background: var(--surface-2);
-    border: 1px solid var(--color-border);
-    border-left: 3px solid var(--char-color, var(--color-border));
-    font-size: var(--fs-caption);
-  }
-  .lobby-row.ready {
-    border-color: rgba(56, 245, 168, 0.4);
-    border-left-color: var(--color-accent);
-    background: rgba(56, 245, 168, 0.06);
-  }
-  .lobby-row.empty {
-    opacity: 0.4;
-    justify-content: center;
-    border-left-color: transparent;
-    border-style: dashed;
-  }
-  .lobby-char {
-    font-size: 1.05rem;
-  }
-  .lobby-name {
-    flex: 1;
-    min-width: 0;
-    font-weight: 700;
-    color: var(--color-text-main);
-    display: flex;
-    align-items: center;
-    gap: 0.45rem;
-    white-space: nowrap;
+  .play-cta {
+    --accent: var(--color-primary);
+    min-height: clamp(84px, 12dvh, 108px);
+    background: linear-gradient(110deg, #66f7ff, #25dbf8 68%, #13bfdc);
+    border: 0;
+    box-shadow:
+      inset 0 2px #e2ffffa3,
+      inset 0 -5px #0186bf,
+      0 6px 34px -8px #00cdff94;
+    color: #041429;
+    padding-bottom: 1.1rem;
     overflow: hidden;
-    text-overflow: ellipsis;
   }
-  .host-tag {
-    flex: 0 0 auto;
-    font-size: var(--fs-micro);
-    letter-spacing: 0.12em;
-    color: var(--color-primary);
-    border: 1px solid var(--color-border-bright);
-    border-radius: 4px;
-    padding: 0.1rem 0.3rem;
+  .play-cta:not(:disabled):hover {
+    background: linear-gradient(110deg, #9bfeff, #52e9ff 68%, #21c9f1);
+    box-shadow:
+      inset 0 2px #fff8,
+      inset 0 -5px #0ba7cd,
+      0 4px 32px -6px #00cdffbb;
   }
-  .lobby-ready {
-    flex: 0 0 auto;
-    font-size: var(--fs-micro);
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    color: var(--color-text-dim);
+  .play-cta:disabled {
+    filter: saturate(0.4);
   }
-  .lobby-row.ready .lobby-ready {
-    color: var(--color-accent);
-  }
-  .lobby-chars {
-    display: flex;
-    gap: 0.35rem;
-    justify-content: center;
-    flex-wrap: wrap;
-  }
-  .lobby-char-btn {
-    all: unset;
-    cursor: pointer;
-    --char-color: var(--color-primary);
-    width: var(--tap);
-    height: var(--tap);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 1.15rem;
-    border-radius: var(--r-md);
-    background: var(--surface-2);
-    border: 1px solid var(--color-border);
-    transition:
-      border-color var(--transition-fast),
-      transform var(--transition-fast),
-      background var(--transition-fast);
-  }
-  .lobby-char-btn:hover:not(.locked) {
-    border-color: var(--char-color);
-    transform: translateY(-1px);
-  }
-  .lobby-char-btn.selected {
-    border-color: var(--char-color);
-    background: rgba(54, 230, 255, 0.14);
-    box-shadow: 0 0 14px -5px var(--char-color);
-  }
-  .lobby-char-btn.locked {
-    opacity: 0.4;
-    cursor: not-allowed;
-  }
-
-  /* ---- Footer ---- */
-  .menu-footer {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: var(--fs-micro);
-    font-weight: 600;
-    letter-spacing: 0.18em;
-    color: var(--color-text-faint);
-  }
-  .online {
-    color: var(--color-accent);
-  }
-
-  /* ================= ROSTER PANEL ================= */
-  .feature {
-    --char-color: var(--color-primary);
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    gap: 0.7rem;
-    padding: 1rem;
-    border-radius: var(--r-lg);
-    background:
-      radial-gradient(ellipse 70% 90% at 12% 0%, rgba(255, 255, 255, 0.07), transparent 70%),
-      var(--surface-2);
-    border: 1px solid var(--color-border);
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.02);
-  }
-  .feature::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    border-radius: inherit;
-    pointer-events: none;
-    box-shadow: inset 0 0 28px -14px var(--char-color);
-  }
-  .feature.locked {
-    filter: grayscale(0.7);
-  }
-  .feature-head {
-    display: flex;
-    align-items: center;
-    gap: 0.85rem;
-  }
-  .feature-avatar {
-    flex: 0 0 auto;
-    width: 56px;
-    height: 56px;
-    display: grid;
-    place-items: center;
-    font-size: 1.9rem;
-    border-radius: var(--r-md);
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid var(--char-color);
-    box-shadow: 0 0 22px -10px var(--char-color);
-  }
-  .feature-id {
-    min-width: 0;
-  }
-  .feature-name {
-    margin: 0;
-    font-family: var(--font-heading);
-    font-size: 1.2rem;
-    font-weight: 800;
-    letter-spacing: 0.06em;
-    color: var(--color-text-main);
-  }
-  .feature-weapon {
-    margin: 0.1rem 0 0;
-    font-family: var(--font-mono);
-    font-size: var(--fs-micro);
-    font-weight: 600;
-    letter-spacing: 0.1em;
+  .play-cta .mode-label strong {
+    font: 800 clamp(1.4rem, 7.25cqw, 2.2rem)/1 var(--font-heading);
     text-transform: uppercase;
-    color: var(--char-color);
+    letter-spacing: 0.055em;
+    color: inherit;
   }
-  .feature-desc {
-    margin: 0;
-    font-size: var(--fs-caption);
-    line-height: 1.5;
-    color: var(--color-text-dim);
-  }
-  .feature-quirk {
-    margin: 0;
-    font-size: var(--fs-caption);
+  .play-cta .mode-label > span {
+    color: #083356;
     font-weight: 700;
-    line-height: 1.4;
-    color: var(--color-gold);
-  }
-  .gate {
-    display: flex;
-    align-items: center;
-    gap: 0.6rem;
-  }
-  .gate .ui-meter {
-    flex: 1;
-  }
-  .gate-fill {
-    background: linear-gradient(90deg, #8a6b1f, var(--color-gold));
-  }
-  .gate-pct {
-    font-size: var(--fs-micro);
-    font-weight: 700;
-    color: var(--color-gold);
-  }
-
-  .stat-list {
-    display: flex;
-    flex-direction: column;
-    gap: 0.35rem;
-  }
-  .stat {
-    display: grid;
-    grid-template-columns: 4.5rem 1fr 3.2rem;
-    align-items: center;
-    gap: 0.6rem;
-  }
-  .stat-label {
-    font-size: var(--fs-micro);
-    font-weight: 700;
-    letter-spacing: 0.1em;
     text-transform: uppercase;
-    color: var(--color-text-dim);
+    letter-spacing: 0.055em;
   }
-  .stat-track {
-    height: 6px;
+  .play-cta .glyph {
+    font-size: 2rem;
+    width: 1.1em;
   }
-  .spacer-track {
-    border-radius: var(--r-pill);
-    background: repeating-linear-gradient(
-      90deg,
-      rgba(255, 255, 255, 0.08) 0 4px,
-      transparent 4px 8px
-    );
-  }
-  .stat-fill {
+  .stripes {
+    flex: 0 0 18%;
+    align-self: stretch;
+    margin: -1.5rem -4% -1.5rem 0;
+    transform: skewX(-22deg);
     background: linear-gradient(
       90deg,
-      color-mix(in srgb, var(--char-color) 45%, #000),
-      var(--char-color)
+      #087eac30 17%,
+      transparent 17% 26%,
+      #087eac45 26% 51%,
+      transparent 51% 60%,
+      #087eac55 60%
     );
   }
-  .stat-val {
-    font-size: var(--fs-micro);
-    font-weight: 700;
-    text-align: right;
-    color: var(--color-text-main);
+  .daily {
+    --accent: #ffd252;
   }
-
-  /* Thumbnail rail */
-  .rail {
-    display: flex;
-    gap: 0.5rem;
-    margin: 0.85rem -0.2rem 0;
-    padding: 0.2rem;
+  .daily:disabled {
+    --accent: #91a3c4;
+    color: #94a8c2;
   }
-  .thumb {
-    all: unset;
-    box-sizing: border-box;
-    cursor: pointer;
-    --char-color: var(--color-primary);
-    flex: 0 0 auto;
-    width: 74px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 0.25rem;
-    padding: 0.55rem 0.3rem;
-    border-radius: var(--r-md);
-    background: var(--surface-2);
-    border: 1px solid var(--color-border);
-    transition:
-      border-color var(--transition-fast),
-      background var(--transition-fast),
-      transform var(--transition-fast);
+  .daily:not(:disabled) strong {
+    color: #ffdf81;
   }
-  .thumb:hover {
-    transform: translateY(-2px);
-    border-color: var(--char-color);
+  .daily:disabled strong {
+    color: #b7c8e0;
   }
-  .thumb.active {
-    border-color: var(--char-color);
-    background: rgba(255, 255, 255, 0.07);
-    box-shadow: 0 0 18px -8px var(--char-color);
+  .coop {
+    --accent: #94bcff;
   }
-  .thumb.locked {
-    opacity: 0.5;
-  }
-  .thumb-icon {
-    font-size: 1.4rem;
-    line-height: 1.1;
-  }
-  .thumb-name {
-    font-size: 0.55rem;
-    font-weight: 700;
-    letter-spacing: 0.06em;
-    color: var(--color-text-dim);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 100%;
-  }
-  .thumb.active .thumb-name {
-    color: var(--color-text-main);
-  }
-
-  /* Threat level */
-  .corruption {
-    margin-top: 1rem;
-    padding: 0.85rem 1rem;
-    border-radius: var(--r-md);
-    border: 1px solid var(--tier-color);
-    background: color-mix(in srgb, var(--tier-color) 7%, transparent);
-    --tier-color: var(--color-primary);
-  }
-  .corruption.tone-relaxed {
-    --tier-color: var(--color-accent);
-  }
-  .corruption.tone-standard {
-    --tier-color: var(--color-primary);
-  }
-  .corruption.tone-brutal {
-    --tier-color: var(--color-secondary);
-  }
-  .corruption-desc {
-    margin: 0.5rem 0 0;
-    font-size: var(--fs-micro);
-    line-height: 1.55;
-    color: var(--color-text-dim);
-  }
-
-  /* The confirm action carries more weight than the escape hatch, so it
-     takes twice the footer width instead of splitting it 50/50. */
-  .ui-btn.back {
-    flex: 1;
-  }
-  .ui-btn.deploy {
-    flex: 2;
-  }
-
-  /* ================= SHOP PANEL ================= */
-  .shop-grid {
-    display: flex;
-    flex-direction: column;
-    gap: 0.5rem;
-  }
-  /* The surcharge is the one rule players must understand to plan a purchase,
-     so it is stated once at the top rather than repeated on every card. */
-  .shop-note {
-    margin: 0 0 0.75rem;
-    font-size: var(--fs-micro);
-    line-height: 1.5;
-    color: var(--color-text-faint);
-  }
-  .shop-cat {
-    margin: 1rem 0 0.45rem;
-    font-family: var(--font-heading);
-    font-size: var(--fs-micro);
-    letter-spacing: 0.14em;
-    color: var(--color-text-faint);
-  }
-  .shop-cat:first-of-type {
-    margin-top: 0;
-  }
-  .purge-grid {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.35rem;
-  }
-  .purge-chip {
-    padding: 0.3rem 0.6rem;
-    border-radius: var(--r-sm);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: var(--surface-2);
-    color: var(--color-text-faint);
-    font-size: var(--fs-micro);
-    cursor: pointer;
-  }
-  .purge-chip:hover {
-    border-color: rgba(255, 255, 255, 0.3);
-    color: var(--color-text);
-  }
-  .purge-chip.on {
-    border-color: var(--color-secondary);
-    color: var(--color-secondary);
-    background: rgba(255, 60, 120, 0.12);
-  }
-  .shop-card {
-    position: relative;
-    border-radius: var(--r-md);
-    background: var(--surface-2);
-    border: 1px solid var(--color-border);
-    overflow: hidden;
-    transition: border-color var(--transition-fast);
-  }
-  .shop-card:hover {
-    border-color: rgba(255, 255, 255, 0.18);
-  }
-  /* Progress wash reads build-out at a glance, before any text is parsed */
-  .shop-progress {
-    position: absolute;
-    inset: 0 auto 0 0;
-    background: linear-gradient(90deg, rgba(54, 230, 255, 0.14), rgba(54, 230, 255, 0.03));
-    transition: width var(--transition-smooth);
-  }
-  .shop-card.maxed {
-    border-color: rgba(56, 245, 168, 0.35);
-  }
-  .shop-card.maxed .shop-progress {
-    background: linear-gradient(90deg, rgba(56, 245, 168, 0.16), rgba(56, 245, 168, 0.04));
-  }
-  .shop-card.poor {
-    opacity: 0.72;
-  }
-  .shop-body {
-    position: relative;
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-    padding: 0.75rem 0.85rem;
-  }
-  .shop-icon {
-    flex: 0 0 auto;
-    width: 36px;
-    height: 36px;
+  .tile-grid {
     display: grid;
-    place-items: center;
-    font-size: 1.15rem;
-    border-radius: var(--r-sm);
-    background: rgba(255, 255, 255, 0.05);
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: clamp(0.25rem, 1.9cqw, 0.75rem);
+    margin-top: 0.45rem;
   }
-  .shop-text {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 0.2rem;
-  }
-  .shop-name {
-    margin: 0;
-    font-size: var(--fs-label);
-    font-weight: 700;
-    color: var(--color-text-main);
-  }
-  .shop-desc {
-    margin: 0;
-    font-size: var(--fs-micro);
-    line-height: 1.35;
-    color: var(--color-text-dim);
-  }
-  .shop-level {
+  .tile {
     display: flex;
     align-items: center;
-    gap: 0.45rem;
-    margin-top: 0.15rem;
+    justify-content: center;
+    flex-direction: column;
+    min-height: clamp(68px, 9.75dvh, 92px);
+    gap: 0.4rem;
+    border: 1px solid #a1cbff35;
+    border-radius: var(--r-md);
+    font-size: clamp(0.64rem, 2.8cqw, 0.84rem);
+    font-weight: 650;
+    color: #e3edff;
+    background: linear-gradient(180deg, #172343, #101832);
+    box-shadow: 0 6px 20px -5px #02061180;
+    transition:
+      background 0.16s,
+      border-color 0.16s;
   }
-  .shop-card.maxed .ui-pip.on {
-    background: var(--color-accent);
-    box-shadow: 0 0 6px rgba(56, 245, 168, 0.8);
+  .tile :global(svg) {
+    font-size: 1.6rem;
+    color: #9fc2ff;
   }
-  .shop-lv {
-    font-size: var(--fs-micro);
-    color: var(--color-text-faint);
+  .tile:hover,
+  .tile:focus-visible {
+    border-color: #85dbff;
+    background: #1b334f;
   }
-  .ui-btn.buy {
-    flex: 0 0 auto;
-    min-width: 5.2rem;
-    padding: 0.6rem 0.7rem;
-    font-family: var(--font-mono);
-    font-size: var(--fs-caption);
+  .tile:hover :global(svg),
+  .tile:focus-visible :global(svg) {
+    color: #58e8ff;
   }
-  .ui-btn.buy.can-buy {
-    background: rgba(255, 216, 77, 0.14);
-    border-color: rgba(255, 216, 77, 0.45);
-    color: var(--color-gold);
+  .utilities {
+    display: flex;
+    justify-content: center;
+    gap: min(1rem, 2cqw);
   }
-  .ui-btn.buy.can-buy:hover {
-    background: rgba(255, 216, 77, 0.24);
+  .utilities button {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 0.52em;
+    min-height: var(--tap);
+    font-size: clamp(0.74rem, 3cqw, 0.86rem);
+    padding-inline: min(3.25cqw, 1.2rem);
+    font-weight: 600;
+    color: #b8cced;
+    border-radius: var(--r-sm);
+    background: #0509198a;
   }
-  .shop-card.maxed .ui-btn.buy {
-    background: rgba(56, 245, 168, 0.1);
-    border-color: rgba(56, 245, 168, 0.3);
-    color: var(--color-accent);
-    opacity: 1;
+  .utilities button:hover {
+    color: white;
+    background: #d4faff12;
+  }
+  .utilities :global(svg) {
+    font-size: 1.4em;
   }
 
-  /* ================= RESPONSIVE ================= */
-
-  /* Desktop: the brand and the actions sit side by side, so the wordmark
-     gets to be big and the button stack stays in one comfortable reading
-     column instead of stretching across the whole window. */
-  @media (min-width: 900px) and (min-height: 560px) {
+  @media (orientation: portrait), (max-width: 540px) {
+    .menu-viewport {
+      padding-top: calc(var(--safe-top) + clamp(0.6rem, 2dvh, 2rem));
+      padding-bottom: calc(var(--safe-bottom) + 0.5rem);
+    }
     .menu-content {
-      max-width: 62rem;
-      gap: 2rem;
+      display: flex;
+      flex-direction: column;
+      gap: clamp(0.75rem, 2dvh, 1.5rem);
+      width: min(100%, 31rem);
     }
-    .hero-split {
-      display: grid;
-      grid-template-columns: 1.1fr 0.9fr;
-      align-items: center;
-      gap: 3.5rem;
+    /* A flexing hangar and controls sized against the usable viewport
+       (after safe-area padding) keep both title and footer on small phones. */
+    .menu-viewport:not(.party) .menu-content,
+    .menu-viewport:not(.party) .brand {
+      flex: 0 1 auto;
+      min-height: 0;
     }
-    .brand {
-      text-align: left;
-    }
-    .wordmark {
-      font-size: clamp(2.5rem, 15cqw, 5.5rem);
-      text-align: left;
-      text-indent: 0;
-    }
-    .tagline {
-      margin-top: 1.2rem;
-      font-size: 0.72rem;
+    h1,
+    .tagline,
+    .menu-actions {
+      flex: none;
     }
     .menu-actions {
-      max-width: 26rem;
       width: 100%;
-      justify-self: end;
+      gap: clamp(0.38rem, 1.3cqh, 1.1rem);
     }
-    .play-cta {
-      min-height: 78px;
+    .mode:not(.play-cta) {
+      min-height: clamp(54px, 9.4cqh, 88px);
+      padding-block: clamp(0.45rem, 1.45cqh, 1rem);
     }
-    .play-label {
-      font-size: 1.6rem;
+    .mode.play-cta {
+      min-height: clamp(64px, 11.5cqh, 110px);
+      padding-block: clamp(0.55rem, 1.6cqh, 1.05rem);
     }
-  }
-
-  /* Short viewports (landscape phones, small laptop windows): shrink the
-     hero so Play stays above the fold. */
-  /* Tall portrait phones (modern flagships, and any phone once installed as a
-     PWA reclaims the browser chrome). The column is a fixed stack of six
-     sections, so on a 930px screen it finished around 640px and `margin: auto`
-     split the leftover ~290px evenly above and below — a lot of dead screen
-     with the controls bunched in the middle. Scale the rhythm and the touch
-     targets with the room available instead. */
-  @media (min-height: 820px) and (orientation: portrait) {
-    .menu-content {
-      gap: clamp(1.4rem, 3.4vh, 2.4rem);
+    .tile-grid .tile {
+      min-height: clamp(55px, 9.5cqh, 90px);
     }
-    /* The wordmark is deliberately NOT grown here. "FIGHTERS" measures ~6.1em
-       in Orbitron 800, so anything past 15cqw overflows the column and the
-       word breaks into "FIGHTER / S" — the exact failure the base rule's
-       comment warns about. Extra height has to come from rhythm and touch
-       targets, not type size. */
-    .play-cta {
-      min-height: 88px;
+    h1 {
+      font-size: min(13cqw, 6.4dvh);
     }
-    .tile {
-      min-height: 104px;
+    .hero {
+      height: min(53cqw, 25dvh);
+      min-height: 13dvh;
+      margin: 0 auto;
     }
-  }
-
-  /* Short portrait phones (~640-740px tall: most budget Androids, and any
-     phone once an installed PWA reclaims the browser chrome) fell between the
-     full layout and the 560px landscape rule, so they got neither — full
-     spacing and a full-size wordmark on a screen with no room for either.
-     Compact proportionally rather than waiting for the screen to get tiny. */
-  @media (max-height: 740px) and (orientation: portrait) {
-    .wordmark {
-      font-size: clamp(1.6rem, 13cqw, 2.8rem);
+    .fighter-name,
+    .version {
+      display: none;
     }
     .tagline {
-      margin-top: 0.35rem;
-      letter-spacing: 0.26em;
-      text-indent: 0.26em;
+      font-size: 0.65rem;
+      margin-top: 1.5dvh;
+    }
+    .party .tagline,
+    .party .hero {
+      display: none;
+    }
+    .party h1 {
+      font-size: min(11cqw, 5dvh);
+    }
+    @container menu-space (max-height: 680px) {
+      .lobby .brand {
+        display: none;
+      }
+    }
+    @container menu-space (max-height: 530px) {
+      .menu-viewport:not(.party) .menu-content,
+      .menu-viewport:not(.party) .brand {
+        flex: none;
+      }
+      .hero {
+        display: none;
+      }
+    }
+  }
+  @media (max-height: 740px) and (max-width: 1024px), (max-height: 610px) {
+    .menu-viewport {
+      --gap: 0.5rem;
+      padding-block: calc(var(--safe-top) + 0.5rem) calc(var(--safe-bottom) + 0.4rem);
+    }
+    .menu-content {
+      gap: clamp(0.4rem, 1.25dvh, 1rem);
+    }
+    .mode {
+      min-height: 56px;
+      padding-block: 0.6rem;
+    }
+    .play-cta {
+      min-height: 68px;
+      padding-block: 0.7rem 0.8rem;
+    }
+    .glyph {
+      font-size: 1.6rem;
+    }
+    .play-cta .glyph {
+      font-size: 1.8rem;
+    }
+    .tile {
+      min-height: 61px;
+      gap: 0.16rem;
+    }
+    .tile-grid {
+      margin-top: 0.15rem;
+    }
+    .tile :global(svg) {
+      font-size: 1.32rem;
+    }
+    .status-strip {
+      margin-bottom: 0;
+    }
+  }
+  @media (max-height: 560px) and (min-width: 541px) {
+    /* Reclaim the margins on landscape phones. Keep both fixed action bars
+       and the content between them large enough for touch. */
+    #main-menu :global(.menu-sheet) {
+      --gutter: 0.85rem;
+      --sp-3: 0.32rem;
+      --sp-4: 0.55rem;
+      --sp-5: 0.32rem;
+      --modal-max-h: calc(100dvh - var(--safe-top) - var(--safe-bottom) - 0.75rem);
+      padding-block: var(--safe-top) var(--safe-bottom);
+    }
+    #main-menu :global(.menu-sheet .foot) {
+      padding-bottom: var(--sp-3);
+    }
+    #main-menu :global(.menu-sheet.as-sheet .panel) {
+      max-height: var(--modal-max-h);
+    }
+    #main-menu :global(.menu-sheet .grab) {
+      display: none;
+    }
+    .menu-viewport {
+      --gap: 0.35rem;
+    }
+    .menu-content {
+      grid-template-columns: 1fr 1.15fr;
+      gap: 4%;
+    }
+    .lobby .brand {
+      display: none;
+    }
+    .lobby .menu-content {
+      display: block;
+      max-width: 50rem;
+    }
+    .mode {
+      min-height: 48px;
+      padding-block: 0.45rem;
     }
     .play-cta {
       min-height: 60px;
     }
-    .tile {
-      min-height: 64px;
+    .play-cta .mode-label strong {
+      font-size: 1.4rem;
     }
-  }
-
-  @media (max-height: 560px) {
-    .menu-content {
-      /* Below the responsive clamp's floor on purpose: at ~390px of height
-         (landscape phone) the column was overflowing by a few pixels, and a
-         flat 1rem here was overriding the height-aware gap with a LARGER
-         value than the screen could afford. */
-      gap: 0.6rem;
+    .mode-label {
+      gap: 0.1rem;
     }
-    /* --gutter is tuned for portrait, where vertical room is plentiful. In
-       landscape it is the last few pixels between fitting and scrolling, and
-       the safe-area inset alone is enough to keep clear of the notch. */
-    .menu-viewport {
-      padding-top: max(var(--safe-top), 0.35rem);
-      padding-bottom: max(var(--safe-bottom), 0.35rem);
+    .mode-label strong {
+      font-size: 0.95rem;
     }
-    .wordmark {
-      font-size: clamp(1.6rem, 12cqw, 2.4rem);
-    }
-    .tagline {
-      margin-top: 0.4rem;
-      font-size: 0.55rem;
-      letter-spacing: 0.3em;
-      text-indent: 0.3em;
-    }
-    .play-cta {
-      min-height: 58px;
+    .mode-label > span {
+      font-size: 0.66rem;
     }
     .tile {
-      min-height: 62px;
+      min-height: 52px;
     }
-  }
-
-  /* Landscape phone: side-by-side is the only way the whole menu fits in
-     ~360px of height. Brand left, actions right, nothing below the fold. */
-  @media (max-height: 560px) and (min-width: 680px) {
-    .menu-content {
-      max-width: 52rem;
+    .tile :global(svg) {
+      font-size: 1.2rem;
     }
-    .hero-split {
-      display: grid;
-      grid-template-columns: 0.9fr 1.1fr;
-      align-items: center;
-      gap: 2rem;
-    }
-    .brand {
-      text-align: left;
-    }
-    .wordmark {
-      text-align: left;
-      text-indent: 0;
-      font-size: clamp(1.9rem, 14cqw, 3rem);
-    }
-    .tile-grid {
-      grid-template-columns: repeat(4, 1fr);
-    }
-    .tile {
-      min-height: 56px;
-      align-items: center;
-      text-align: center;
-    }
-    .tile-meta {
+    .version {
       display: none;
     }
   }
-
-  @media (prefers-reduced-motion: reduce) {
-    .glow,
-    .wordmark .accent,
-    .tagline::after,
-    .daily-dot.on {
-      animation: none;
+  @media (max-height: 370px) and (min-width: 541px) {
+    .tagline {
+      gap: 0.5rem;
+      white-space: nowrap;
+      letter-spacing: 0.25em;
+    }
+    .tagline::before,
+    .tagline::after {
+      width: 2em;
+    }
+    .menu-viewport {
+      --gap: 0.25rem;
+      padding-block: calc(var(--safe-top) + 0.25rem) calc(var(--safe-bottom) + 0.25rem);
+    }
+    .fighter-name {
+      font-size: 0.7rem;
+      gap: 0.35rem;
+    }
+    .weapon {
+      padding-left: 0.35rem;
+      font-size: 0.55rem;
+    }
+    .mode {
+      min-height: 46px;
+      padding-block: 0.3rem;
+    }
+    .play-cta {
+      min-height: 52px;
+    }
+    .tile {
+      min-height: 48px;
+    }
+  }
+  @media (max-height: 695px) and (max-width: 540px), (max-height: 350px) {
+    #main-menu :global(.menu-sheet) {
+      --sp-3: 0.34rem;
+      --sp-4: 0.35rem;
+      --gutter: 0.75rem;
+    }
+    #main-menu :global(.menu-sheet.as-sheet .panel) {
+      max-height: calc(100dvh - var(--safe-top) - 6px);
+    }
+    #main-menu :global(.menu-sheet .ui-title) {
+      font-size: 0.92rem;
+    }
+  }
+  @container (max-width: 320px) {
+    .utilities button {
+      padding-inline: 0.45rem;
+    }
+    .utilities button:has(+ button + button) :global(svg) {
+      display: none;
+    }
+    .stripes {
+      flex-basis: 12%;
+    }
+    .mode-label > span {
+      letter-spacing: 0;
+    }
+    .tile {
+      font-size: 0.62rem;
     }
   }
 </style>

@@ -1,16 +1,20 @@
 <script lang="ts">
+  import { pingSquad } from '../systems/SquadPing';
+  import Icon from './Icon.svelte';
   import { onMount } from 'svelte';
   import {
+    controlsEnabled,
     updateVirtualJoystick,
     resetVirtualJoystick,
     triggerOverload,
   } from '../systems/InputSystem';
+  import { getJoystickSensitivity } from '../core/SettingsManager';
   import { uiState } from '../core/UIState.svelte.ts';
 
   const isTouchDevice =
     typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
 
-  // let joystickZone: HTMLElement; // Unused in this version as we bind events to div directly
+  const active = $derived(controlsEnabled());
   let joyCenterX = $state(0);
   let joyCenterY = $state(0);
   let knobX = $state(0);
@@ -21,57 +25,30 @@
   // Reactive because the travel ring is drawn from it.
   let maxRadius = $state(50);
 
-  function computeMaxRadius() {
-    return Math.min(70, Math.max(44, window.innerWidth * 0.07));
-  }
-
-  function handleStart(e: TouchEvent | MouseEvent) {
-    if (e.cancelable) e.preventDefault();
-    if (touchId !== null) return;
-    maxRadius = computeMaxRadius();
-
-    const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
-    const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY;
-
-    if ('touches' in e) touchId = e.touches[0].identifier;
-
-    joyCenterX = clientX;
-    joyCenterY = clientY;
+  function handleStart(e: PointerEvent) {
+    if (!active || touchId !== null || e.button !== 0) return;
+    const zone = e.currentTarget as HTMLElement;
+    zone.setPointerCapture(e.pointerId);
+    touchId = e.pointerId;
+    maxRadius = Math.min(
+      innerHeight * 0.3,
+      Math.min(70, Math.max(44, innerWidth * 0.07)) / getJoystickSensitivity(),
+    );
+    joyCenterX = e.clientX;
+    joyCenterY = e.clientY;
     isDragging = true;
-
-    updatePos(clientX, clientY);
+    updatePos(e.clientX, e.clientY);
   }
 
-  function handleMove(e: TouchEvent | MouseEvent) {
-    if (e.cancelable) e.preventDefault();
-    if (!isDragging) return;
-
-    let clientX, clientY;
-    if ('touches' in e) {
-      const touch = Array.from(e.changedTouches).find((t) => t.identifier === touchId);
-      if (!touch) return;
-      clientX = touch.clientX;
-      clientY = touch.clientY;
-    } else {
-      clientX = e.clientX;
-      clientY = e.clientY;
-    }
-
-    updatePos(clientX, clientY);
+  function handleMove(e: PointerEvent) {
+    if (active && touchId === e.pointerId) updatePos(e.clientX, e.clientY);
   }
 
-  function handleEnd(e: TouchEvent | MouseEvent) {
-    if (!isDragging) return;
-
-    if ('touches' in e) {
-      const touch = Array.from(e.changedTouches).find((t) => t.identifier === touchId);
-      if (!touch) return;
-    }
-
+  function handleEnd(e?: PointerEvent) {
+    if (e && touchId !== e.pointerId) return;
     isDragging = false;
     touchId = null;
-    knobX = 0;
-    knobY = 0;
+    knobX = knobY = 0;
     resetVirtualJoystick();
   }
 
@@ -89,31 +66,32 @@
     updateVirtualJoystick(knobX / maxRadius, knobY / maxRadius);
   }
 
+  $effect(() => {
+    if (!active) handleEnd();
+  });
   onMount(() => {
-    window.addEventListener('mousemove', handleMove);
-    window.addEventListener('mouseup', handleEnd);
+    const cancel = () => handleEnd();
+    window.addEventListener('blur', cancel);
+    window.addEventListener('resize', cancel);
+    document.addEventListener('visibilitychange', cancel);
     return () => {
-      window.removeEventListener('mousemove', handleMove);
-      window.removeEventListener('mouseup', handleEnd);
+      window.removeEventListener('blur', cancel);
+      window.removeEventListener('resize', cancel);
+      document.removeEventListener('visibilitychange', cancel);
+      cancel();
     };
   });
 </script>
 
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<!-- Steering layer stands down entirely during a breach: the mini-game owns
-     every touch, and the fighter is parked at the terminal anyway. -->
-<div
-  class="mobile-controls-layer"
-  class:active={uiState.gameState === 'PLAYING' && !uiState.breach}
->
-  <!-- Interaction Zone -->
+<div class="mobile-controls-layer" class:active>
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="joystick-zone"
-    ontouchstart={handleStart}
-    ontouchmove={handleMove}
-    ontouchend={handleEnd}
-    ontouchcancel={handleEnd}
-    onmousedown={handleStart}
+    onpointerdown={handleStart}
+    onpointermove={handleMove}
+    onpointerup={handleEnd}
+    onpointercancel={handleEnd}
+    onlostpointercapture={handleEnd}
   >
     {#if isDragging}
       <!-- The ring is drawn at the real `maxRadius`, so "knob touching the
@@ -130,14 +108,28 @@
     {/if}
   </div>
 
+  {#if active && !uiState.dive && uiState.isMultiplayer}
+    <button
+      class="ping-btn"
+      aria-label="Ping squad"
+      title="Ping squad ({uiState.usingGamepad ? 'Y' : 'G'})"
+      onclick={(e) => {
+        pingSquad();
+        e.currentTarget.blur();
+      }}
+    >
+      <Icon name="signal" />Ping{#if uiState.usingGamepad || !isTouchDevice}<kbd
+          >{uiState.usingGamepad ? 'Y' : 'G'}</kbd
+        >{/if}
+    </button>
+  {/if}
   <!-- Overload trigger: touch equivalent of SPACE. Only materializes when the
        ability is charged, so it never clutters the screen otherwise. -->
-  {#if isTouchDevice && uiState.overloadCharge >= 100 && !uiState.overloadActive}
+  {#if active && !uiState.dive && isTouchDevice && uiState.health.current > 0 && uiState.overloadCharge >= 100 && !uiState.overloadActive}
     <button
       class="overload-btn"
-      ontouchstart={(e) => {
-        e.preventDefault();
-        triggerOverload();
+      onpointerdown={(e) => {
+        if (e.button === 0) triggerOverload();
       }}
       onclick={triggerOverload}
       aria-label="Activate Overclock"
@@ -151,6 +143,55 @@
 </div>
 
 <style>
+  .ping-btn {
+    position: absolute;
+    z-index: 2;
+    right: calc(var(--safe-right) + 1rem);
+    bottom: calc(var(--safe-bottom) + 1.5rem);
+    min-width: 64px;
+    min-height: 48px;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 6px;
+    color: #95ebff;
+    font: 800 0.74rem var(--font-mono);
+    text-transform: uppercase;
+    background: #091831eb;
+    border: 1px solid #4380a5;
+    border-radius: 14px;
+    touch-action: manipulation;
+    cursor: pointer;
+  }
+  .ping-btn:active {
+    background: #134064;
+  }
+  .ping-btn :global(svg) {
+    width: 16px;
+    height: 16px;
+  }
+  .ping-btn kbd {
+    color: #defaff;
+    border: 1px solid #486588;
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+  :global(body.inverted-controls) .ping-btn {
+    left: calc(var(--safe-left) + 1rem);
+    right: auto;
+  }
+  @media (orientation: landscape) and (max-height: 520px) and (any-pointer: coarse) {
+    .ping-btn {
+      right: calc(var(--safe-right) + 6rem);
+      bottom: calc(var(--safe-bottom) + clamp(20px, 7vh, 38px));
+      min-width: 50px;
+      flex-direction: column;
+      gap: 2px;
+    }
+    :global(body.inverted-controls) .ping-btn {
+      left: calc(var(--safe-left) + 6rem);
+    }
+  }
   .mobile-controls-layer {
     position: fixed;
     inset: 0;
@@ -177,6 +218,7 @@
     inset: 0;
     pointer-events: auto;
     z-index: 1;
+    touch-action: none;
     -webkit-user-select: none;
     user-select: none;
   }
@@ -288,10 +330,20 @@
     }
   }
 
-  /* Desktop Hide */
-  @media (pointer: fine) {
-    .mobile-controls-layer {
+  @media (orientation: landscape) and (max-height: 520px) {
+    .overload-btn {
+      bottom: calc(var(--safe-bottom, 0px) + clamp(12px, 5vh, 30px));
+      width: 64px;
+      height: 64px;
+    }
+  }
+  @media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
+    .mobile-controls-layer .joystick-zone {
       display: none;
+    }
+    .ping-btn {
+      min-height: 40px;
+      padding: 0 10px;
     }
   }
 </style>

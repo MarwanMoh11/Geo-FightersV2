@@ -1,6 +1,8 @@
+import { MAX_MODE } from './debug';
 import * as THREE from 'three';
 import { world } from './world';
-import { WEAPONS, getWeaponStatsAtLevel } from './WeaponRegistry';
+import { createWeapon } from './loadout';
+import { WEAPONS } from './WeaponRegistry';
 
 /**
  * Activate ?max stress-test mode. Called once when the run starts.
@@ -9,8 +11,7 @@ import { WEAPONS, getWeaponStatsAtLevel } from './WeaponRegistry';
  * - Forces the horde spawner to saturate at MAX_ENEMIES.
  */
 export function applyMaxMode(scene: THREE.Scene): void {
-  const isMax = !!(window as any).__MAX_MODE;
-  if (!isMax) return;
+  if (!MAX_MODE) return;
 
   const player = world.with('isLocalPlayer', 'health').first;
   if (!player) return;
@@ -45,35 +46,8 @@ export function applyMaxMode(scene: THREE.Scene): void {
   for (const weaponId of allWeaponIds) {
     const def = WEAPONS[weaponId];
     const maxLvl = def.maxLevel;
-    const stats = getWeaponStatsAtLevel(weaponId, maxLvl);
-    if (!stats) continue;
-
     slots.push({ weaponId, level: maxLvl });
-
-    world.add({
-      isWeapon: true,
-      weaponId,
-      ownerId: player.id,
-      position: new THREE.Vector3(),
-      velocity: new THREE.Vector3(),
-      weapon: {
-        cooldownTimer: 0,
-        fireRate: stats.cooldown,
-        damage: stats.damage,
-        bulletSpeed: def.baseSpeed,
-        bulletColor: def.color,
-        bulletLifetime: def.baseLifetime,
-        category: def.category,
-        bulletWidth: def.bulletWidth,
-        bulletLength: def.bulletLength,
-        visualStyle: def.visualStyle,
-        bulletCount: stats.projectiles,
-        bulletSpread: def.baseSpread,
-        knockback: def.baseKnockback,
-        bulletPierce: stats.pierce,
-        bulletExplodeRadius: def.explodeRadius,
-      },
-    });
+    createWeapon(player, weaponId, maxLvl);
   }
   player.weaponSlots = slots;
 }

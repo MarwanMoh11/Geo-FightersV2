@@ -1,198 +1,142 @@
 <script lang="ts">
-  // --- DIVE HUD ---
-  // Pure-DOM overlay mounted while a breach dive is active. It is the ONLY
-  // HUD on screen during a dive (App.svelte unmounts the arena HUD), so it
-  // carries everything the player needs: the clock, the objective, their
-  // health, and — critically — a radar.
-  //
-  // The radar is not decoration. The dive camera can only frame ~±13 world
-  // units while objectives sit out to r=17, so without a bearing readout the
-  // player simply wanders until the clock runs out. That was the single
-  // biggest reason the dive read as "a mess": the objective was usually
-  // off-screen with nothing pointing at it.
-  import { uiState } from '../core/UIState.svelte.ts';
+  import { uiState } from '../core/UIState.svelte';
   import { ejectDive } from '../systems/BreachDiveSystem';
+  import Icon from './Icon.svelte';
 
   const dive = $derived(uiState.dive);
+  const clamp = (n: number) => Math.max(0, Math.min(1, n));
+  const trace = $derived(dive ? clamp(dive.trace / Math.max(1, dive.traceMax)) : 0);
+  const health = $derived(dive ? clamp(dive.health / Math.max(1, dive.healthMax)) : 0);
+  const shield = $derived(clamp(uiState.breachShield));
+  const objective = $derived(dive ? clamp(dive.progress / Math.max(1, dive.progressMax)) : 0);
+  const seconds = $derived(Math.max(0, Math.ceil(dive?.secondsLeft ?? 0)));
+  const touch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+  const blips = ['#ffda70', '#ffffff', '#53ffc8', '#ff5c7e'];
 
-  const traceRatio = $derived(dive ? Math.min(1, dive.trace / dive.traceMax) : 0);
-  const critical = $derived(traceRatio >= 0.82);
-  const hpRatio = $derived(dive ? Math.max(0, dive.health / dive.healthMax) : 1);
-
-  // Trace colour band: cyan → amber → red as the clock burns down.
-  function traceColor(t: number): string {
-    if (t < 0.5) {
-      const k = t / 0.5;
-      return `rgb(${Math.round(54 + 201 * k)},${Math.round(230 - 46 * k)},${Math.round(255 - 178 * k)})`;
-    }
-    const k = (t - 0.5) / 0.5;
-    return `rgb(255,${Math.round(184 - 123 * k)},${Math.round(77 - 16 * k)})`;
+  function sentence(text: string) {
+    return text === text.toUpperCase()
+      ? (text.charAt(0) + text.slice(1).toLowerCase()).replace(/\bice\b/gi, 'ICE')
+      : text;
   }
 
-  function clock(seconds: number): string {
-    const s = Math.max(0, Math.ceil(seconds));
-    return s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : `${s}`;
-  }
-
-  // Radar blips arrive packed as [nx, nz, kind, ...]; unpack for the template.
-  const blips = $derived.by(() => {
-    const raw = dive?.radar ?? [];
-    const out: { x: number; y: number; kind: number }[] = [];
-    for (let i = 0; i + 2 < raw.length; i += 3) {
-      out.push({ x: raw[i], y: raw[i + 1], kind: raw[i + 2] });
-    }
-    return out;
-  });
-
-  const BLIP_COLOR = ['#ffd75e', '#ffffff', '#3dff9a', '#ff3d55'];
-
-  /* Briefing shows for a few seconds at the start of each dive, keyed on the
-     node so re-entering a different one briefs again. */
-  let showBrief = $state(false);
+  // The system also sends the briefing as the first banner. Give both
+  // sources one short-lived line, so the flight path stays clear.
+  let update = $state('');
   $effect(() => {
-    const id = dive?.nodeId;
-    if (!id) {
-      showBrief = false;
-      return;
-    }
-    showBrief = true;
-    const t = setTimeout(() => (showBrief = false), 4200);
-    return () => clearTimeout(t);
+    const d = dive;
+    if (!d?.bannerSeq) return;
+    const brief = d.banner === d.brief;
+    update = sentence(d.banner);
+    const timer = setTimeout(() => (update = ''), brief ? 3600 : 2200);
+    return () => clearTimeout(timer);
   });
 </script>
 
 {#if dive}
-  <div class="dive-hud" style={`--bcolor:${dive.color};`}>
-    <!-- Damage vignette — re-keyed per hit so the flash restarts -->
-    <div class="hurt" class:on={dive.hurt > 0}></div>
-
-    <!-- ---------- TOP: the clock ---------- -->
+  <div class="dive-hud tnum" style:--accent={dive.color}>
+    <div class="edge" class:hurt={dive.hurt > 0}></div>
     <div class="top">
-      <div class="clock-row">
-        <div class="clock" class:crit={critical}>
-          <span class="clock-num">{clock(dive.secondsLeft)}</span>
-          <span class="clock-unit">s</span>
+      <section class="objective panel" data-check aria-label="Dive objective">
+        <div class="meta">
+          <Icon name="target" />{dive.name}<span>Sec {dive.security}</span>{#if dive.overclock}<b
+              >OC</b
+            >{/if}
         </div>
-        <div class="clock-meta">
-          <div class="trace-label">
-            <span>TRACE</span>
-            <span class="trace-num">{Math.floor(traceRatio * 100)}%</span>
-          </div>
-          <div class="trace-bar" class:crit={critical}>
-            <div
-              class="trace-fill"
-              style={`width:${traceRatio * 100}%;background:${traceColor(traceRatio)};`}
-            ></div>
-            <!-- Scrub floor: kills push trace back, but never past this tick -->
-            <div
-              class="trace-floor"
-              style={`left:${Math.min(100, (dive.traceFloor / dive.traceMax) * 100)}%;`}
-            ></div>
-          </div>
-        </div>
-        <button class="eject" onclick={ejectDive} aria-label="Eject from dive"> EJECT </button>
-      </div>
-
-      <!-- ---------- Objective card ---------- -->
-      <div class="obj">
-        <div class="obj-head">
-          <span class="obj-icon">{dive.icon}</span>
-          <span class="obj-name">{dive.name}</span>
-          <span class="obj-verb">{dive.verb}</span>
-          <span class="sec" aria-label={`Security ${dive.security}`}>
-            {#each [0, 1, 2, 3] as i (i)}
-              <i class:lit={i < dive.security}></i>
-            {/each}
-          </span>
-          {#if dive.overclock}<span class="oc">OC</span>{/if}
-        </div>
-        <div class="obj-stage">{dive.stage}</div>
-        <div class="obj-text">{dive.objectiveText}</div>
+        <strong>{dive.stage || dive.verb}</strong>
+        <div class="details">{dive.objectiveText}</div>
         {#if dive.progressMax > 0}
-          <div class="obj-bar">
-            <div
-              class="obj-bar-fill"
-              style={`width:${Math.min(100, (dive.progress / dive.progressMax) * 100)}%;`}
-            ></div>
+          <div
+            class="bar"
+            role="progressbar"
+            aria-label="Objective progress"
+            aria-valuenow={Math.round(objective * 100)}
+          >
+            <i style:transform="scaleX({objective})"></i>
           </div>
         {/if}
-        {#if dive.note}
-          <div class="obj-note">{dive.note}</div>
+        {#if update || dive.note}
+          <div class="note" role="status">
+            {dive.kind === 'stashden' && dive.note && dive.banner === dive.brief
+              ? sentence(dive.note)
+              : update || sentence(dive.note)}
+          </div>
         {/if}
+      </section>
+      <div class="clock panel" class:warn={trace >= 0.6} class:danger={trace >= 0.82} data-check>
+        <span class="remaining" role="timer"><Icon name="timer" />{seconds}s</span>
+        <span class="trace">Trace {Math.floor(trace * 100)}%</span>
+        <div
+          class="bar"
+          role="progressbar"
+          aria-label="Trace"
+          aria-valuenow={Math.round(trace * 100)}
+        >
+          <i style:transform="scaleX({trace})"></i>
+          <span
+            class="floor"
+            style:left="{100 * clamp(dive.traceFloor / Math.max(1, dive.traceMax))}%"
+          ></span>
+        </div>
+        <button
+          class="eject"
+          onclick={ejectDive}
+          aria-label="Eject from dive"
+          title="Eject from dive and forfeit its reward ({uiState.usingGamepad ? 'B' : 'Esc'})"
+        >
+          Eject
+          {#if uiState.usingGamepad || !touch}<kbd>{uiState.usingGamepad ? 'B' : 'Esc'}</kbd>{/if}
+        </button>
       </div>
     </div>
 
-    <!-- ---------- Centre banner ---------- -->
-    {#key dive.bannerSeq}
-      {#if dive.banner}
-        <div class="banner">{dive.banner}</div>
+    <section class="vitals panel" data-check aria-label="Dive status">
+      <div class="meter" class:danger={health < 0.34}>
+        <div>
+          <Icon name="health" />Integrity
+          <b>{Math.max(0, Math.ceil(dive.health))}/{dive.healthMax}</b>
+        </div>
+        <div class="bar"><i style:transform="scaleX({health})"></i></div>
+      </div>
+      {#if uiState.isMultiplayer}
+        <div
+          class="meter shield"
+          class:danger={shield < 0.35}
+          title="Your squad defends this shield in the arena"
+        >
+          <div><Icon name="shield" />Door shield <b>{Math.ceil(shield * 100)}%</b></div>
+          <div class="bar"><i style:transform="scaleX({shield})"></i></div>
+        </div>
       {/if}
-    {/key}
-
-    <!-- ---------- BOTTOM: vitals + radar ---------- -->
-    <div class="bottom">
-      <div class="vitals">
-        <div class="hp-label">
-          <span>INTEGRITY</span>
-          <span class="hp-num">{Math.max(0, Math.floor(dive.health))}</span>
-        </div>
-        <div class="hp-bar" class:low={hpRatio < 0.34}>
-          <div class="hp-fill" style={`width:${hpRatio * 100}%;`}></div>
-        </div>
-        <div class="threats">
-          <span class="ice-count" class:hot={dive.iceCount >= 45} class:swarm={dive.iceCount >= 90}>
-            <span class="ice-dot"></span>
-            {dive.iceCount} ICE
-          </span>
-          {#if dive.turretCount > 0}
-            <span class="turret-count">
-              <span class="turret-dot"></span>
-              {dive.turretCount} GUN{dive.turretCount === 1 ? '' : 'S'}
-            </span>
-          {/if}
-        </div>
+      <div class="threats">
+        <span><i></i>{dive.iceCount} ICE</span>
+        {#if dive.turretCount > 0}<span
+            ><i></i>{dive.turretCount} {dive.turretCount === 1 ? 'gun' : 'guns'}</span
+          >{/if}
       </div>
+    </section>
 
-      <div class="radar" aria-hidden="true">
-        <svg viewBox="-1.1 -1.1 2.2 2.2">
-          <circle class="radar-rim" cx="0" cy="0" r="1" />
-          <circle class="radar-mid" cx="0" cy="0" r="0.5" />
-          <line class="radar-cross" x1="-1" y1="0" x2="1" y2="0" />
-          <line class="radar-cross" x1="0" y1="-1" x2="0" y2="1" />
-          {#each blips as b, i (i)}
-            <circle
-              cx={b.x}
-              cy={b.y}
-              r={b.kind === 3 ? 0.055 : 0.095}
-              fill={BLIP_COLOR[b.kind] ?? '#fff'}
-              class:pulse={b.kind === 1 || b.kind === 2}
-            />
-          {/each}
-          <!-- The player is always the centre of the disc -->
-          <circle class="radar-self" cx="0" cy="0" r="0.07" />
-        </svg>
-      </div>
+    <div
+      class="radar"
+      data-check
+      role="img"
+      aria-label="Radar. Gold objectives, white active targets, green exits and red enemies."
+    >
+      <svg viewBox="-1.15 -1.15 2.3 2.3" aria-hidden="true">
+        <circle cx="0" cy="0" r="1.1" fill="#050e23e8" stroke="#5784a4" stroke-width=".026" />
+        <path d="M0-1.08V1.08M-1.08 0H1.08" stroke="#294c69" stroke-width=".016" />
+        <circle cx="0" cy="0" r=".55" fill="none" stroke="#294c69" stroke-width=".018" />
+        {#each Array((dive.radar.length / 3) | 0) as _, i (i)}
+          {@const kind = dive.radar[i * 3 + 2]}
+          <circle
+            cx={dive.radar[i * 3]}
+            cy={dive.radar[i * 3 + 1]}
+            r={kind === 3 ? 0.054 : 0.092}
+            fill={blips[kind] ?? '#fff'}
+          />
+        {/each}
+        <circle cx="0" cy="0" r=".077" fill="#58eeff" stroke="#fff" stroke-width=".022" />
+      </svg>
     </div>
-
-    <!-- Entry briefing. `dive.brief` was written by every verb in
-         DiveVerbs.ts and then rendered nowhere, so a dive dropped you into an
-         unfamiliar sub-scene with a one-word verb and no statement of what
-         you were actually there to do. It rides the enter flash and clears
-         itself. -->
-    {#if showBrief && dive.brief}
-      <div class="brief">
-        <span class="brief-verb">{dive.verb}</span>
-        <span class="brief-text">{dive.brief}</span>
-      </div>
-    {/if}
-
-    {#if uiState.diveTransition}
-      <div
-        class="transition"
-        class:enter={uiState.diveTransition === 'enter'}
-        class:exit={uiState.diveTransition === 'exit'}
-      ></div>
-    {/if}
   </div>
 {/if}
 
@@ -200,497 +144,330 @@
   .dive-hud {
     position: fixed;
     inset: 0;
-    z-index: var(--z-hud);
     pointer-events: none;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    align-items: center;
-    padding: calc(var(--safe-top) + 0.75rem) calc(var(--safe-right) + 0.9rem)
-      calc(var(--safe-bottom) + 1rem) calc(var(--safe-left) + 0.9rem);
-    color: #fff;
+    z-index: var(--z-hud);
+    --pad: clamp(12px, 2vw, 24px);
+    --top: calc(var(--safe-top) + var(--pad));
+    --left: calc(var(--safe-left) + var(--pad));
+    --right: calc(var(--safe-right) + var(--pad));
+    --bottom: calc(var(--safe-bottom) + var(--pad));
+    color: #eff6ff;
+    font: 700 14px/1.28 var(--font-body);
   }
-
-  /* ---------- damage vignette ---------- */
-  .hurt {
+  .edge {
     position: absolute;
     inset: 0;
-    opacity: 0;
-    transition: opacity 0.25s ease-out;
-    background: radial-gradient(ellipse at center, transparent 42%, rgba(255, 30, 60, 0.55) 100%);
+    box-shadow: inset 0 0 40px transparent;
   }
-  .hurt.on {
-    opacity: 1;
-    transition: opacity 0.04s linear;
+  .edge.hurt {
+    box-shadow: inset 0 0 32px #ff24585c;
   }
-
-  /* ---------- top ---------- */
+  .panel {
+    background: linear-gradient(110deg, #0d1d37f7, #050e21f0);
+    border: 1px solid #385674;
+    border-radius: 14px;
+    box-shadow: 0 4px 18px #01071455;
+  }
   .top {
-    width: min(94vw, 560px);
-    display: flex;
-    flex-direction: column;
-    gap: 0.45rem;
-  }
-
-  .clock-row {
-    display: flex;
-    align-items: center;
-    gap: 0.7rem;
-  }
-
-  .clock {
-    display: flex;
-    align-items: baseline;
-    gap: 0.1rem;
-    font-family: var(--font-heading);
-    line-height: 1;
-    color: #fff;
-    text-shadow: 0 0 12px var(--bcolor);
-  }
-  .clock-num {
-    font-size: 2.1rem;
-    font-variant-numeric: tabular-nums;
-  }
-  .clock-unit {
-    font-size: 0.8rem;
-    opacity: 0.6;
-  }
-  .clock.crit {
-    color: #ff3d55;
-    text-shadow: 0 0 14px #ff3d55;
-    animation: crit-pulse 0.55s steps(2) infinite;
-  }
-  @keyframes crit-pulse {
-    50% {
-      opacity: 0.5;
-    }
-  }
-
-  .clock-meta {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .trace-label {
+    position: absolute;
+    top: var(--top);
+    left: var(--left);
+    right: var(--right);
     display: flex;
     justify-content: space-between;
-    font-family: var(--font-mono);
-    font-size: 0.58rem;
-    letter-spacing: 0.16em;
-    color: rgba(255, 255, 255, 0.72);
-    margin-bottom: 0.18rem;
+    align-items: start;
+    gap: 12px;
   }
-  .trace-num {
-    color: var(--bcolor);
-    font-weight: 700;
+  .objective {
+    display: grid;
+    gap: 6px;
+    padding: 13px 16px;
+    width: min(370px, 50%);
+    border-color: color-mix(in srgb, var(--accent) 42%, #233a52);
   }
-
-  .trace-bar {
+  .meta,
+  .meter div:first-child,
+  .remaining,
+  .threats,
+  .threats span {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .meta {
+    color: var(--accent);
+    font: 800 12px/1.2 var(--font-mono);
+    text-transform: uppercase;
+    letter-spacing: 0.055em;
+  }
+  .meta span {
+    color: #b9cbe4;
+    margin-left: auto;
+  }
+  .meta b {
+    color: #ffcf67;
+  }
+  .meta :global(svg),
+  .meter :global(svg) {
+    width: 16px;
+    height: 16px;
+    flex: none;
+  }
+  strong {
+    font: 850 17px/1.3 var(--font-heading);
+    text-wrap: balance;
+  }
+  .details {
+    color: #dce9fc;
+  }
+  .note {
+    font-size: 13px;
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .bar {
+    height: 6px;
+    background: #273956;
+    border-radius: 2px;
     position: relative;
-    height: 9px;
-    border-radius: 5px;
-    background: rgba(255, 255, 255, 0.09);
     overflow: hidden;
   }
-  .trace-fill {
+  .bar i {
+    display: block;
+    transform-origin: left;
+    width: 100%;
     height: 100%;
-    box-shadow: 0 0 8px currentColor;
-    transition: width 0.12s linear;
+    background: var(--ink, var(--accent));
   }
-  /* The scrub floor: trace can be pushed back by kills, but not past here. */
-  .trace-floor {
+  .floor {
     position: absolute;
     top: 0;
     bottom: 0;
     width: 2px;
-    background: rgba(255, 255, 255, 0.7);
-    box-shadow: 0 0 6px rgba(255, 255, 255, 0.8);
+    background: #fff;
   }
-  .trace-bar.crit {
-    animation: crit-pulse 0.55s steps(2) infinite;
+  .clock {
+    --ink: #73eaff;
+    width: 284px;
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    align-items: center;
+    gap: 4px 10px;
+    padding: 10px 12px;
   }
-
+  .clock.warn {
+    --ink: #ffcc6a;
+  }
+  .clock .bar {
+    grid-column: 1/3;
+  }
+  .remaining {
+    font: 900 24px/1 var(--font-mono);
+    color: var(--ink);
+  }
+  .remaining :global(svg) {
+    width: 20px;
+    height: 20px;
+  }
+  .trace {
+    text-align: right;
+    font: 700 13px/1.1 var(--font-mono);
+  }
   .eject {
-    pointer-events: auto;
-    flex: none;
-    /* Full tap target — bailing out mid-dive shouldn't need precision */
-    min-height: var(--tap);
+    grid-column: 3;
+    grid-row: 1/3;
     display: flex;
     align-items: center;
     justify-content: center;
-    font-family: var(--font-mono);
-    font-size: var(--fs-micro);
-    font-weight: 700;
-    letter-spacing: 0.14em;
-    color: #ff8fa3;
-    background: rgba(40, 6, 14, 0.72);
-    border: 1px solid rgba(255, 61, 85, 0.55);
-    border-radius: var(--r-sm);
-    padding: 0.5rem 0.75rem;
-    cursor: pointer;
-    transition: background var(--transition-fast);
-  }
-  .eject:hover {
-    background: rgba(70, 8, 20, 0.85);
-    color: #fff;
-  }
-
-  /* ---------- objective card ---------- */
-  .obj {
-    border: 1px solid var(--bcolor);
+    flex-direction: column;
+    gap: 3px;
+    min-height: 46px;
+    min-width: 56px;
+    color: #ffadc0;
+    background: #47193388;
+    border: 1px solid #8f3c5c;
     border-radius: 9px;
-    background: rgba(6, 12, 20, 0.72);
-    box-shadow: 0 0 20px color-mix(in srgb, var(--bcolor) 32%, transparent);
-    padding: 0.45rem 0.75rem 0.6rem;
+    cursor: pointer;
+    pointer-events: auto;
+    font: 800 13px/1 var(--font-body);
+    touch-action: manipulation;
   }
-
-  .obj-head {
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-    font-family: var(--font-heading);
-    font-size: 0.8rem;
-    letter-spacing: 0.1em;
-    color: var(--bcolor);
-    text-shadow: 0 0 8px var(--bcolor);
+  .eject:is(:hover, :focus-visible) {
+    background: #722740;
   }
-  .obj-icon {
-    font-size: 1rem;
-    filter: drop-shadow(0 0 6px var(--bcolor));
+  .eject:focus-visible {
+    outline: 2px solid white;
+    outline-offset: 3px;
   }
-  .obj-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  kbd {
+    font: 700 10px/1 var(--font-mono);
   }
-  .obj-verb {
-    font-family: var(--font-mono);
-    font-size: 0.52rem;
-    letter-spacing: 0.16em;
-    color: rgba(255, 255, 255, 0.6);
-    text-shadow: none;
-  }
-
-  .sec {
-    margin-left: auto;
-    display: flex;
-    gap: 2px;
-  }
-  .sec i {
-    width: 6px;
-    height: 6px;
-    border-radius: 1px;
-    background: rgba(255, 255, 255, 0.16);
-  }
-  .sec i.lit {
-    background: #ff3d55;
-    box-shadow: 0 0 5px #ff3d55;
-  }
-
-  .oc {
-    font-family: var(--font-mono);
-    font-size: 0.5rem;
-    color: #ff3d77;
-    text-shadow: 0 0 6px #ff3d77;
-    animation: crit-pulse 0.9s steps(2) infinite;
-  }
-
-  .obj-stage {
-    margin-top: 0.22rem;
-    font-family: var(--font-heading);
-    font-size: 1.05rem;
-    letter-spacing: 0.08em;
-    color: #fff;
-    text-shadow: 0 0 10px rgba(255, 255, 255, 0.45);
-  }
-  .obj-text {
-    margin-top: 0.1rem;
-    font-family: var(--font-mono);
-    font-size: 0.68rem;
-    color: rgba(255, 255, 255, 0.86);
-  }
-  .obj-note {
-    margin-top: 0.22rem;
-    font-family: var(--font-mono);
-    font-size: 0.58rem;
-    letter-spacing: 0.1em;
-    color: #ffd75e;
-    text-shadow: 0 0 6px rgba(255, 215, 94, 0.6);
-  }
-
-  .obj-bar {
-    margin-top: 0.4rem;
-    height: 6px;
-    border-radius: 3px;
-    background: rgba(255, 255, 255, 0.09);
-    overflow: hidden;
-  }
-  .obj-bar-fill {
-    height: 100%;
-    background: var(--bcolor);
-    box-shadow: 0 0 7px var(--bcolor);
-    transition: width 0.14s ease-out;
-  }
-
-  /* ---------- banner ---------- */
-  .banner {
-    font-family: var(--font-heading);
-    font-size: clamp(1.1rem, 4vw, 1.9rem);
-    letter-spacing: 0.14em;
-    text-align: center;
-    color: #fff;
-    text-shadow:
-      0 0 18px var(--bcolor),
-      0 0 40px var(--bcolor);
-    animation: banner-in 2.6s ease-out forwards;
-  }
-  @keyframes banner-in {
-    0% {
-      opacity: 0;
-      transform: scale(1.12);
-    }
-    12% {
-      opacity: 1;
-      transform: scale(1);
-    }
-    72% {
-      opacity: 1;
-    }
-    100% {
-      opacity: 0;
-    }
-  }
-
-  /* ---------- bottom ---------- */
-  .bottom {
-    width: min(94vw, 560px);
-    display: flex;
-    align-items: flex-end;
-    justify-content: space-between;
-    gap: 0.8rem;
-  }
-
   .vitals {
-    flex: 1;
-    min-width: 0;
-    max-width: 320px;
+    position: absolute;
+    left: var(--left);
+    bottom: var(--bottom);
+    width: 248px;
+    padding: 12px 14px;
+    display: grid;
+    gap: 9px;
   }
-  .hp-label {
-    display: flex;
-    justify-content: space-between;
-    font-family: var(--font-mono);
-    font-size: 0.56rem;
-    letter-spacing: 0.16em;
-    color: rgba(255, 255, 255, 0.72);
-    margin-bottom: 0.18rem;
+  .meter {
+    --ink: #5df0c2;
+    color: var(--ink);
+    display: grid;
+    gap: 5px;
   }
-  .hp-num {
-    color: #4dff88;
-    font-weight: 700;
+  .shield {
+    --ink: #74dfff;
   }
-  .hp-bar {
-    height: 10px;
-    border-radius: 5px;
-    background: rgba(255, 255, 255, 0.09);
-    overflow: hidden;
+  .meter b {
+    margin-left: auto;
+    color: white;
+    font: 800 14px/1 var(--font-mono);
   }
-  .hp-fill {
-    height: 100%;
-    background: #4dff88;
-    box-shadow: 0 0 9px #4dff88;
-    transition: width 0.12s linear;
+  .clock.danger,
+  .meter.danger {
+    --ink: #ff88a9;
   }
-  .hp-bar.low .hp-fill {
-    background: #ff3d3d;
-    box-shadow: 0 0 11px #ff3d3d;
-  }
-
   .threats {
-    margin-top: 0.35rem;
-    display: flex;
-    align-items: center;
-    gap: 0.7rem;
+    font: 750 12px/1 var(--font-mono);
+    color: #c6d9f3;
+    gap: 14px;
   }
-  .ice-count,
-  .turret-count {
-    display: flex;
-    align-items: center;
-    gap: 0.35rem;
-    font-family: var(--font-mono);
-    font-size: 0.58rem;
-    letter-spacing: 0.14em;
-    color: rgba(255, 255, 255, 0.66);
-    font-variant-numeric: tabular-nums;
-  }
-  .ice-dot,
-  .turret-dot {
+  .threats i {
+    background: #ff587a;
     width: 7px;
     height: 7px;
     border-radius: 50%;
-    background: #ff3d55;
-    box-shadow: 0 0 6px #ff3d55;
   }
-  .turret-dot {
+  .threats span + span i {
+    background: #ffcf78;
     border-radius: 1px;
-    background: #ffb84d;
-    box-shadow: 0 0 6px #ffb84d;
   }
-  .ice-count.hot {
-    color: #ff8fa3;
-  }
-  /* The room is genuinely full — this should feel alarming. */
-  .ice-count.swarm {
-    color: #ff3d55;
-    animation: crit-pulse 0.7s steps(2) infinite;
-  }
-  .turret-count {
-    color: #ffd9a0;
-  }
-
-  /* ---------- radar ---------- */
   .radar {
-    flex: none;
-    width: clamp(84px, 22vw, 116px);
+    position: absolute;
+    right: var(--right);
+    bottom: var(--bottom);
+    width: clamp(92px, 17vmin, 148px);
     aspect-ratio: 1;
-    border-radius: 50%;
-    background: rgba(4, 9, 16, 0.68);
-    border: 1px solid color-mix(in srgb, var(--bcolor) 55%, transparent);
-    box-shadow: 0 0 16px color-mix(in srgb, var(--bcolor) 30%, transparent);
-    overflow: hidden;
   }
   .radar svg {
+    display: block;
     width: 100%;
     height: 100%;
-    display: block;
   }
-  .radar-rim,
-  .radar-mid {
-    fill: none;
-    stroke: rgba(255, 255, 255, 0.16);
-    stroke-width: 0.018;
-  }
-  .radar-cross {
-    stroke: rgba(255, 255, 255, 0.1);
-    stroke-width: 0.014;
-  }
-  .radar-self {
-    fill: #7fe7ff;
-    stroke: #fff;
-    stroke-width: 0.025;
-  }
-  .radar circle.pulse {
-    animation: blip-pulse 1.1s ease-in-out infinite;
-  }
-  @keyframes blip-pulse {
-    50% {
-      opacity: 0.35;
+  @media (max-width: 720px), (max-height: 520px) {
+    .dive-hud {
+      --pad: 8px;
+      font-size: 12px;
+    }
+    .panel {
+      border-radius: 10px;
+    }
+    .objective {
+      width: min(340px, 57%);
+      gap: 4px;
+      padding: 8px 10px;
+    }
+    .meta {
+      font-size: 10px;
+    }
+    .meta :global(svg),
+    .meter :global(svg) {
+      width: 13px;
+      height: 13px;
+    }
+    strong {
+      font-size: 13px;
+      line-height: 1.16;
+    }
+    .note {
+      font-size: 11px;
+    }
+    .clock {
+      width: min(220px, 42%);
+      gap: 2px 7px;
+      padding: 6px 7px;
+    }
+    .eject {
+      font-size: 12px;
+      min-width: 48px;
+      min-height: 44px;
+    }
+    .bar {
+      height: 4px;
+    }
+    .trace {
+      font-size: 11px;
+    }
+    .remaining {
+      font-size: 18px;
+      gap: 4px;
+    }
+    .remaining :global(svg) {
+      width: 15px;
+      height: 15px;
+    }
+    .vitals {
+      width: 185px;
+      padding: 8px 10px;
+      gap: 6px;
+    }
+    .meter {
+      gap: 3px;
+    }
+    .meter b,
+    .threats {
+      font-size: 11px;
+    }
+    .threats i {
+      width: 6px;
+      height: 6px;
+    }
+    .radar {
+      width: clamp(74px, 21vmin, 100px);
     }
   }
-
-  /* ---------- entry briefing ---------- */
-  .brief {
-    position: absolute;
-    left: 50%;
-    top: 38%;
-    transform: translateX(-50%);
-    width: max-content;
-    max-width: min(88vw, 30rem);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 0.3rem;
-    padding: 0.85rem 1.2rem;
-    border-radius: var(--r-lg);
-    background: rgba(4, 10, 16, 0.82);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
-    border: 1px solid var(--bcolor);
-    box-shadow: 0 0 30px -8px var(--bcolor);
-    text-align: center;
-    pointer-events: none;
-    animation: brief-cycle 4.2s ease-out both;
-  }
-  .brief-verb {
-    font-family: var(--font-heading);
-    font-size: var(--fs-label);
-    font-weight: 800;
-    letter-spacing: 0.2em;
-    color: var(--bcolor);
-    text-shadow: 0 0 12px var(--bcolor);
-  }
-  .brief-text {
-    font-size: var(--fs-caption);
-    line-height: 1.5;
-    color: rgba(255, 255, 255, 0.86);
-    text-wrap: balance;
-  }
-  @keyframes brief-cycle {
-    0% {
-      opacity: 0;
-      transform: translateX(-50%) translateY(10px);
+  @media (max-width: 540px) and (orientation: portrait) {
+    .top {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 6px;
     }
-    9% {
-      opacity: 1;
-      transform: translateX(-50%) translateY(0);
+    .clock {
+      grid-row: 1;
+      width: 100%;
+      padding: 4px 8px;
+      gap: 1px 9px;
     }
-    82% {
-      opacity: 1;
+    .clock .bar {
+      height: 5px;
+      margin-bottom: 4px;
     }
-    100% {
-      opacity: 0;
+    .trace {
+      font-size: 12px;
+    }
+    .remaining {
+      font-size: 20px;
+    }
+    .objective {
+      width: 100%;
+    }
+    .vitals {
+      width: min(60%, 226px);
     }
   }
-
-  /* ---------- transitions ---------- */
-  .transition {
-    position: fixed;
-    inset: 0;
-    pointer-events: none;
-    z-index: 95;
-    background: transparent;
-  }
-  .transition.enter {
-    animation: dive-enter 0.45s ease-out forwards;
-  }
-  .transition.exit {
-    animation: dive-exit 0.45s ease-out forwards;
-  }
-  @keyframes dive-enter {
-    0% {
-      background: rgba(0, 255, 120, 0.55);
+  @media (prefers-reduced-motion: no-preference) {
+    .dive-hud {
+      animation: connect 0.24s ease-out;
     }
-    100% {
-      background: transparent;
+    .edge {
+      transition: box-shadow 0.1s;
     }
   }
-  @keyframes dive-exit {
-    0% {
-      background: transparent;
-    }
-    35% {
-      background: rgba(255, 255, 255, 0.7);
-    }
-    100% {
-      background: transparent;
-    }
-  }
-
-  @media (max-width: 480px) {
-    .clock-num {
-      font-size: 1.6rem;
-    }
-    .obj-stage {
-      font-size: 0.9rem;
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .clock.crit,
-    .trace-bar.crit,
-    .oc,
-    .ice-count.swarm,
-    .radar circle.pulse {
-      animation: none;
+  @keyframes connect {
+    from {
+      opacity: 0.4;
     }
   }
 </style>

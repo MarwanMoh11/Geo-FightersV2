@@ -1,250 +1,216 @@
 <script lang="ts">
-  // Door prompt (Phase 1.96 JACK IN): shown while standing at a ready node.
-  // Keyboard shortcuts live in BreachSystem; these buttons are the mouse/touch
-  // path so mobile players get the same verbs.
-  import { uiState } from '../core/UIState.svelte.ts';
+  import { uiState } from '../core/UIState.svelte';
   import { startBreach, useSkeletonKey } from '../systems/BreachSystem';
-  import { haptics } from '../core/haptics';
+  import Icon from './Icon.svelte';
 
-  function jack(overclock: boolean) {
-    haptics.select();
-    startBreach(overclock);
-  }
-
-  function key() {
-    haptics.select();
-    useSkeletonKey();
-  }
+  const touch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+  const pad = $derived(uiState.usingGamepad);
+  const showKeys = $derived(pad || !touch);
+  let prompt = $derived(uiState.breachPrompt);
+  let charged = $derived(touch && uiState.overloadCharge >= 100 && !uiState.overloadActive);
 </script>
 
-{#if uiState.breachPrompt && !uiState.breach}
-  {@const p = uiState.breachPrompt}
-  <div class="breach-prompt" style={`--pcolor:${p.color};`}>
-    <div class="bp-head">
-      <span class="bp-icon" aria-hidden="true">{p.icon}</span>
-      <span class="bp-name">{p.name}</span>
-      {#if p.opened}
-        <span class="bp-flag">BREACHED</span>
-      {/if}
-    </div>
-
-    <!-- Rootkits are the only exploits in the game and nothing used to say
-         where they came from. Vault doors now advertise it up front. -->
-    {#if p.rootkit}
-      <div class="bp-rootkit">
-        <span aria-hidden="true">💀</span>
-        ROOTKIT VAULT — win the dive to pull an exploit
-      </div>
-    {/if}
-
-    <div class="bp-sec">
-      {#if p.security === 0}
-        Security zero — first breach is free
-      {:else}
-        Security
-        <span class="bp-pips" aria-label="Security level {p.security} of 3">
-          {#each Array(3) as _, i (i)}
-            <span class="bp-pip" class:on={i < p.security}></span>
-          {/each}
+{#if prompt && !uiState.breach && !uiState.hazardWarning}
+  <div class="dock" class:party={uiState.isMultiplayer} class:charged>
+    <section class="breach-prompt" style:--accent={prompt.color} aria-label={prompt.name}>
+      <header>
+        <Icon name={prompt.opened ? 'unlock' : 'lock'} />
+        <strong>{prompt.name}</strong>
+        <span class="rating" aria-label="Security level {prompt.security} of 3">
+          Security {prompt.security}/3
         </span>
+      </header>
+      {#if prompt.rootkit}
+        <p>
+          <Icon name="chip" />
+          {uiState.exploitSlots.some(Boolean)
+            ? 'Win at 80% Trace or less for an exploit.'
+            : 'Win the dive to earn your first exploit.'}
+        </p>
       {/if}
-    </div>
-
-    <div class="bp-buttons">
-      <button class="bp-btn main" onclick={() => jack(false)}>
-        <span class="bp-label">Jack in</span>
-        <kbd class="kbd pointer-only">E</kbd>
-      </button>
-      <!-- The trade is now stated outright: it used to read "OVERCLOCK ×2"
-           with nothing to say what doubled or what it cost. -->
-      <button class="bp-btn oc" onclick={() => jack(true)}>
-        <span class="bp-label">Overclock</span>
-        <span class="bp-sub">2× loot · harder</span>
-        <kbd class="kbd pointer-only">Q</kbd>
-      </button>
-      {#if p.hasKey}
-        <button class="bp-btn key" onclick={key}>
-          <span class="bp-label">🗝️ Key</span>
-          <span class="bp-sub">Skip it</span>
-          <kbd class="kbd pointer-only">F</kbd>
+      <div class="actions">
+        <button class="bp-btn main" onclick={() => startBreach(false)}>
+          <span
+            >Jack in {#if showKeys}<kbd>{pad ? 'X' : 'E'}</kbd>{/if}</span
+          >
+          <small>Hack & dive</small>
         </button>
-      {/if}
-    </div>
+        <button class="bp-btn oc" onclick={() => startBreach(true)}>
+          <span
+            >Overclock {#if showKeys}<kbd>{pad ? 'RB' : 'Q'}</kbd>{/if}</span
+          >
+          <small>Harder · bonus loot</small>
+        </button>
+        {#if prompt.hasKey}
+          <button class="bp-btn key" onclick={useSkeletonKey}>
+            <span
+              >Key {#if showKeys}<kbd>{pad ? 'LB' : 'F'}</kbd>{/if}</span
+            >
+            <small>Skip both</small>
+          </button>
+        {/if}
+      </div>
+    </section>
   </div>
 {/if}
 
 <style>
-  .breach-prompt {
-    /* FIXED + above the mobile steering layer (z 80): at its old z-index 6
-       the full-screen joystick zone swallowed every tap on JACK IN, which
-       made breaches unreachable on touch devices. */
+  .dock {
     position: fixed;
-    left: 50%;
-    bottom: 24%;
-    transform: translateX(-50%);
     z-index: var(--z-prompt);
+    left: calc(var(--safe-left) + 12px);
+    right: calc(var(--safe-right) + 12px);
+    bottom: calc(var(--safe-bottom) + clamp(12px, 4vh, 40px));
     display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 0.35rem;
-    padding: 0.7rem 0.9rem;
-    max-width: min(92vw, 26rem);
-    background: rgba(6, 12, 20, 0.92);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
-    border: 1px solid var(--pcolor);
-    border-radius: var(--r-lg);
-    box-shadow:
-      0 0 26px color-mix(in srgb, var(--pcolor) 30%, transparent),
-      var(--elev-2);
-    pointer-events: auto;
-    animation: bp-in 0.18s ease-out;
-  }
-  @keyframes bp-in {
-    from {
-      opacity: 0;
-      transform: translateX(-50%) translateY(8px);
-    }
-  }
-
-  .bp-head {
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-  }
-  .bp-icon {
-    font-size: 1rem;
-    line-height: 1;
-  }
-  .bp-name {
-    font-family: var(--font-heading);
-    font-size: var(--fs-label);
-    font-weight: 800;
-    letter-spacing: 0.1em;
-    color: var(--pcolor);
-    text-shadow: 0 0 10px var(--pcolor);
-  }
-  .bp-flag {
-    font-family: var(--font-mono);
-    font-size: 0.5rem;
-    font-weight: 800;
-    letter-spacing: 0.12em;
-    padding: 0.1rem 0.32rem;
-    border-radius: var(--r-pill);
-    background: rgba(56, 245, 168, 0.16);
-    color: var(--color-accent);
-  }
-
-  .bp-rootkit {
-    display: flex;
-    align-items: center;
-    gap: 0.3rem;
-    padding: 0.2rem 0.5rem;
-    border-radius: var(--r-pill);
-    background: rgba(255, 61, 119, 0.14);
-    border: 1px solid rgba(255, 61, 119, 0.55);
-    font-family: var(--font-mono);
-    font-size: 0.5rem;
-    font-weight: 800;
-    letter-spacing: 0.1em;
-    color: #ffb3c9;
-    text-align: center;
-  }
-
-  .bp-sec {
-    display: flex;
-    align-items: center;
-    gap: 0.35rem;
-    font-family: var(--font-mono);
-    font-size: var(--fs-micro);
-    letter-spacing: 0.1em;
-    color: rgba(255, 255, 255, 0.68);
-  }
-  .bp-pips {
-    display: inline-flex;
-    gap: 3px;
-  }
-  .bp-pip {
-    width: 10px;
-    height: 5px;
-    border-radius: 2px;
-    background: rgba(255, 255, 255, 0.16);
-  }
-  .bp-pip.on {
-    background: var(--color-secondary);
-    box-shadow: 0 0 6px rgba(255, 61, 119, 0.8);
-  }
-
-  .bp-buttons {
-    display: flex;
-    gap: 0.4rem;
-    margin-top: 0.2rem;
-    flex-wrap: wrap;
     justify-content: center;
+    pointer-events: none;
   }
-  /* Every verb is a full-size target: at 0.45rem of padding these were ~26px
-     tall, and missing "Jack in" while a horde closes in is a real loss. */
+  .breach-prompt {
+    display: grid;
+    gap: 9px;
+    width: min(398px, 100%);
+    padding: 12px;
+    background: linear-gradient(120deg, color-mix(in srgb, var(--accent) 8%, #0d1930), #071025 80%);
+    border: 1px solid color-mix(in srgb, var(--accent) 62%, #122641);
+    border-radius: 15px;
+    box-shadow: 0 6px 25px #0109188c;
+    color: #f0f5ff;
+  }
+  header,
+  p,
+  .bp-btn span,
+  .rating {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  header :global(svg),
+  p :global(svg) {
+    width: 16px;
+    height: 16px;
+    flex: none;
+    color: var(--accent);
+  }
+  strong {
+    font: 800 14px/1.2 var(--font-heading);
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+  .rating {
+    margin-left: auto;
+    color: #c1d4ec;
+    white-space: nowrap;
+    font: 700 11px/1 var(--font-mono);
+  }
+  p {
+    margin: 0;
+    color: #c8dbf3;
+    font: 600 12px/1.28 var(--font-body);
+  }
+  p :global(svg) {
+    color: #dfabff;
+  }
+  .actions {
+    display: flex;
+    gap: 7px;
+  }
   .bp-btn {
-    all: unset;
-    box-sizing: border-box;
+    display: grid;
+    align-content: center;
+    justify-items: center;
+    flex: 1.3 1 auto;
+    gap: 4px;
+    min-height: 54px;
+    padding: 6px;
+    background: #142643;
+    box-shadow: inset 0 1px #ffffff11;
+    border: 1px solid #324c6c;
+    border-radius: 9px;
+    color: #f3f9ff;
     cursor: pointer;
-    min-height: var(--tap);
-    min-width: 5.5rem;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 1px;
-    padding: 0.4rem 0.7rem;
-    border-radius: var(--r-md);
-    text-align: center;
-    transition:
-      filter var(--transition-fast),
-      transform var(--transition-fast);
+    touch-action: manipulation;
+    font: 800 14px/1 var(--font-body);
   }
-  .bp-btn:hover {
-    filter: brightness(1.15);
+  .main {
+    color: #061322;
+    background: var(--accent);
+    border-color: transparent;
+  }
+  .key {
+    flex-grow: 0.7;
+    color: #ffdb82;
+  }
+  small {
+    font: 600 11px/1.12 var(--font-body);
+    opacity: 0.91;
+  }
+  kbd {
+    border: 1px solid currentColor;
+    font: 700 11px/1.2 var(--font-mono);
+    padding: 1px 4px;
+    border-radius: 4px;
   }
   .bp-btn:active {
-    transform: scale(0.96);
+    filter: brightness(0.82);
   }
-  .bp-label {
-    font-family: var(--font-mono);
-    font-size: var(--fs-caption);
-    font-weight: 800;
-    letter-spacing: 0.08em;
+  .bp-btn:focus-visible {
+    outline: 2px solid white;
+    outline-offset: 2px;
   }
-  .bp-sub {
-    font-size: 0.5rem;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    opacity: 0.75;
+  @media (hover: hover) {
+    .bp-btn:hover {
+      filter: brightness(1.15);
+    }
   }
-  .bp-btn .kbd {
-    margin-top: 2px;
-    font-size: 0.5rem;
-  }
-
-  .bp-btn.main {
-    background: color-mix(in srgb, var(--pcolor) 26%, transparent);
-    border: 1px solid var(--pcolor);
-    color: #fff;
-    text-shadow: 0 0 6px var(--pcolor);
-  }
-  .bp-btn.oc {
-    background: rgba(255, 61, 119, 0.14);
-    border: 1px solid #ff3d77;
-    color: #ffb3c9;
-  }
-  .bp-btn.key {
-    background: rgba(255, 215, 94, 0.14);
-    border: 1px solid #ffd75e;
-    color: #ffe9a8;
-  }
-
-  @media (max-width: 700px) {
+  @media (max-height: 520px), (max-width: 540px) {
+    .dock {
+      bottom: calc(var(--safe-bottom) + 8px);
+    }
     .breach-prompt {
-      bottom: 30%;
+      padding: 8px;
+      gap: 6px;
+      border-radius: 11px;
+    }
+    .actions {
+      gap: 5px;
+    }
+    .bp-btn {
+      min-height: 46px;
+      font-size: 13px;
+      padding: 5px 4px;
+    }
+    small {
+      font-size: 10.5px;
+    }
+    p {
+      font-size: 11px;
+    }
+    strong {
+      font-size: 12px;
+    }
+    .rating {
+      font-size: 10px;
+    }
+  }
+  @media (max-width: 650px) and (orientation: portrait) {
+    .party {
+      bottom: calc(var(--safe-bottom) + 78px);
+    }
+    .charged.party {
+      right: calc(var(--safe-right) + 94px);
+    }
+    :global(body.inverted-controls) .charged.party {
+      left: calc(var(--safe-left) + 94px);
+      right: calc(var(--safe-right) + 12px);
+    }
+  }
+  @media (max-height: 520px) and (orientation: landscape) {
+    .party {
+      padding-right: 148px;
+    }
+    :global(body.inverted-controls) .party {
+      padding-left: 148px;
+      padding-right: 0;
     }
   }
 </style>

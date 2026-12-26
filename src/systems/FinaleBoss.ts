@@ -1,36 +1,47 @@
-/**
- * FinaleBoss System - The Unkillable Climax
- *
- * The boss is NOT a DPS check. It's a pressure orchestrator.
- * Goal: Survive until the boss escapes at LEVEL_DURATION.
- *
- * Design:
- * - Spawns at 8:00 (BOSS_SPAWN_TIME)
- * - Escapes at 10:00 (LEVEL_DURATION)
- * - Functionally infinite HP
- * - Continuously spawns enemies
- * - Victory = survival
- */
+/** The host simulates the finale. Both peers display the same warnings from
+ * the match clock. Survive the last two minutes or destroy the boss to win. */
 
 import * as THREE from 'three';
 import { world, type Entity } from '../core/world';
-import { spawnEnemy, EnemyType, spawnCredit, spawnEnemyProjectile } from '../core/factories';
+import { spawnEnemy, spawnEnemyProjectile } from '../core/factories';
+import { EnemyType } from '../core/enemyTypes';
 import { getGameTime, LEVEL_DURATION, BOSS_SPAWN_TIME } from './ChestSystem';
 import { triggerVictory } from './GameManager';
-import { addTrauma } from './CameraSystem';
-import { playExplosion, playHurt } from '../core/audio';
+import { playExplosion } from '../core/audio';
 import { dlog } from '../core/debug';
-import { createDynamicBody, isRapierInitialized, removeBody } from '../core/RapierWorld';
-import { spawnDamageNumber } from './DamageNumberSystem';
-import { uiState } from '../core/UIState.svelte';
-import { haptics } from '../core/haptics';
-import { broadcastGameEvent, sendDirectEvent } from '../core/network';
+import { hitPlayer, awardCredits } from './CombatPlayers';
+import { finaleEntrance, reinforcementRoom } from './TimelineSpawner';
+import { BOSS_CLEARANCE, pursuitMap } from './pursuit';
 
 // --- BOSS STATE ---
 let bossSpawned = false;
-let bossEntity: any = null;
+let bossEntity: Entity | null = null;
 
 const BOSS_SIZE = 9;
+const activePilots: Entity[] = [];
+const arenaCenter = new THREE.Vector3();
+const BARRAGE_INTERVAL = 6;
+const CHARGE_DURATION = 1.2;
+const BOLT_COUNT = 12;
+const BOLT_SPEED = 12;
+const BOLT_OFFSET = 1.5;
+const WAVE_INTERVAL = 10;
+const WAVE_RADIUS = 12;
+const WAVE_WARNING = 1;
+const WAVE_LIFETIME = 2.5;
+
+type BossVisuals = {
+  time: number;
+  lead: number;
+  container: THREE.Group;
+  ring1: THREE.Mesh;
+  ring2: THREE.Mesh;
+  ring3: THREE.Mesh;
+  warnings: THREE.Group;
+  paths: THREE.LineSegments<THREE.BufferGeometry, THREE.LineDashedMaterial>;
+  wave: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
+};
+const visuals = new WeakMap<THREE.Object3D, BossVisuals>();
 
 // Boss is now killable. This is the boss HP pool — tune freely. The run is also
 // still winnable by simply surviving until the boss escapes at LEVEL_DURATION.
@@ -43,6 +54,62 @@ const BOSS_MAX_HEALTH = 20000;
 export function resetBoss() {
   bossSpawned = false;
   bossEntity = null;
+  activePilots.length = 0;
+}
+
+/** Keep the same boss and attack timers across a host handoff. */
+export function adoptBoss() {
+  bossEntity = world.with('isBoss').first ?? null;
+  bossSpawned = !!bossEntity;
+}
+
+/** Keep the existing model for the next snapshot and release the simulation. */
+export function relinquishBoss() {
+  resetBoss();
+}
+
+function drawBoss(e: Entity, fx: BossVisuals) {
+  const time = fx.time + fx.lead;
+  const phase = time - BOSS_SPAWN_TIME;
+  const yaw = e.rotationY ?? 0;
+  if (e.transform) e.transform.rotation.y = yaw;
+  fx.ring1.rotation.set(phase * 0.8, phase * 0.5, 0);
+  fx.ring2.rotation.set(0, -phase * 0.6, phase * 0.4);
+  fx.ring3.rotation.set(-phase * 0.7, 0, -phase * 0.3);
+  // Barrage projectiles use world axes even while the enemy turns.
+  fx.warnings.rotation.y = -yaw;
+  const charge = e.chargeTimer ?? 0;
+  fx.paths.visible = charge > 0;
+  if (charge > 0) {
+    const progress = THREE.MathUtils.clamp(1 - (charge - fx.lead) / CHARGE_DURATION, 0, 1);
+    fx.paths.material.opacity = 0.22 + 0.66 * progress;
+    fx.container.scale.setScalar(1.03 + progress * 0.13);
+  } else {
+    fx.container.scale.setScalar(1 + Math.sin(time * 2.2) * 0.05);
+  }
+  const untilWave = WAVE_INTERVAL - (e.shockwaveTimer ?? 0) - fx.lead;
+  fx.wave.visible = untilWave < WAVE_WARNING;
+  if (fx.wave.visible) {
+    const progress = Math.min(1, 1 - untilWave / WAVE_WARNING);
+    fx.wave.material.opacity = 0.18 + 0.54 * progress;
+  }
+}
+
+/** Seek the model directly on reconnect or after skipping any number of frames. */
+export function syncBossVisuals(e: Entity, time: number) {
+  const fx = e.transform && visuals.get(e.transform);
+  if (!fx) return;
+  fx.time = time;
+  fx.lead = 0;
+  drawBoss(e, fx);
+}
+
+/** Interpolate only presentation. A guest never advances authoritative attacks. */
+export function animateBossMirror(e: Entity, dt: number) {
+  const fx = e.transform && visuals.get(e.transform);
+  if (!fx) return;
+  fx.lead = Math.min(0.15, fx.lead + dt);
+  drawBoss(e, fx);
 }
 
 // --- MAIN SYSTEM ---
@@ -61,12 +128,12 @@ export function FinaleBossSystem(dt: number, scene: THREE.Scene) {
     return; // Nothing to do yet
   }
 
-  const player = world.with('isPlayer', 'position').first;
+  const player = nearestLivingPlayer(bossEntity?.position ?? arenaCenter);
   if (!player || !player.health) return;
 
   // A. BOSS SPAWN CHECK (8:00)
   if (!bossSpawned && gameTime >= BOSS_SPAWN_TIME) {
-    spawnBoss(scene, player.position.x, player.position.z);
+    if (!spawnBoss(scene, player.position)) return;
     bossSpawned = true;
     dlog('[BOSS] SYSTEM CORRUPTION has emerged!');
   }
@@ -76,156 +143,82 @@ export function FinaleBossSystem(dt: number, scene: THREE.Scene) {
     // 0. Death check — a depleted boss is destroyed and the run is won.
     if (bossEntity.health && bossEntity.health.current <= 0) {
       dlog('[BOSS] SYSTEM CORRUPTION destroyed!');
-      addTrauma(1.0);
+
       playExplosion();
 
-      // Spawn 200 credits in total (5 shards of 40)
-      const px = bossEntity.position.x;
-      const pz = bossEntity.position.z;
-      for (let i = 0; i < 5; i++) {
-        const angle = (i / 5) * Math.PI * 2;
-        const xOffset = Math.cos(angle) * 1.5;
-        const zOffset = Math.sin(angle) * 1.5;
-        spawnCredit(scene, px + xOffset, pz + zOffset, 40);
-      }
+      // The party defeated the boss. Include downed teammates in the win bonus.
+      for (const pilot of world.with('isPlayer')) if (!pilot.away) awardCredits(pilot, 200);
 
       despawnBoss(scene);
-      broadcastGameEvent('victory'); // notify multiplayer clients (no-op in single-player)
       triggerVictory();
       return;
     }
 
     // 1. Slow chase toward the NEAREST LIVING player (co-op: don't lock onto a
     // downed ghost or only ever the first player entity).
-    const chaseTarget = nearestLivingPlayer(bossEntity.position) ?? player;
-    const dx = chaseTarget.position.x - bossEntity.position.x;
-    const dz = chaseTarget.position.z - bossEntity.position.z;
+    const aim = pursuitMap('boss').toward(bossEntity.position, player.position);
+    const dx = aim.x - bossEntity.position.x;
+    const dz = aim.z - bossEntity.position.z;
     const dist = Math.sqrt(dx * dx + dz * dz);
-
-    if (dist > 2) {
-      const speed = 0.8;
-      bossEntity.velocity.x = (dx / dist) * speed;
-      bossEntity.velocity.z = (dz / dist) * speed;
+    const approaching =
+      (player.position.x - bossEntity.position.x) ** 2 +
+        (player.position.z - bossEntity.position.z) ** 2 >
+      4;
+    if (approaching && dist > 0.0001) {
+      const rate = 0.8 / Math.max(dist, 0.8 * dt);
+      bossEntity.velocity.x = dx * rate;
+      bossEntity.velocity.z = dz * rate;
     } else {
-      bossEntity.velocity.x *= 0.9;
-      bossEntity.velocity.z *= 0.9;
+      const drag = 0.9 ** (dt * 60);
+      bossEntity.velocity.x *= drag;
+      bossEntity.velocity.z *= drag;
     }
 
     // Apply velocity
     bossEntity.position.x += bossEntity.velocity.x * dt;
     bossEntity.position.z += bossEntity.velocity.z * dt;
 
-    // Ticks special attack timers
-    if (bossEntity.barrageTimer === undefined) bossEntity.barrageTimer = 0;
-    if (bossEntity.shockwaveTimer === undefined) bossEntity.shockwaveTimer = 0;
-    if (bossEntity.chargeTimer === undefined) bossEntity.chargeTimer = 0;
-
-    bossEntity.barrageTimer += dt;
-    bossEntity.shockwaveTimer += dt;
-
-    // 2. Glitch Barrage Cooldown Check
-    if (bossEntity.barrageTimer >= 6.0) {
-      bossEntity.chargeTimer = 1.2;
-      bossEntity.barrageTimer = 0;
+    if (bossEntity.velocity.lengthSq() > 0.01) {
+      bossEntity.rotationY = Math.atan2(bossEntity.velocity.x, bossEntity.velocity.z);
     }
-
-    // Warning flash visual logic for 3D geometries
-    const container = bossEntity.transform?.getObjectByName('mesh_container');
-    if (bossEntity.chargeTimer > 0) {
-      bossEntity.chargeTimer -= dt;
-      const pulseSpeed = 25.0;
-      const flash = Math.sin(Date.now() * 0.001 * pulseSpeed) > 0;
-      const scalePulse = 1.0 + Math.sin(Date.now() * 0.001 * pulseSpeed) * 0.15;
-
-      if (container) {
-        container.scale.setScalar(scalePulse);
-        container.traverse((child: THREE.Object3D) => {
-          if (child instanceof THREE.Mesh && child.material) {
-            const mat = child.material;
-            if (!Array.isArray(mat)) {
-              const standardMat = mat as THREE.MeshStandardMaterial;
-              if (standardMat.color) standardMat.color.setHex(flash ? 0xff3333 : 0xffffff);
-              if ('emissive' in standardMat && standardMat.emissive instanceof THREE.Color) {
-                standardMat.emissive.setHex(flash ? 0xff3333 : 0x000000);
-              }
-            }
-          }
-        });
-      }
-
-      if (bossEntity.chargeTimer <= 0) {
-        if (container) {
-          container.scale.setScalar(1.0);
-          resetBossMaterials(container);
-        }
-        fireGlitchRing(scene, bossEntity.position);
-      }
-    } else {
-      if (container) {
-        const ring1 = container.getObjectByName('ring1') as THREE.Mesh | undefined;
-        if (
-          ring1 &&
-          ring1.material &&
-          !Array.isArray(ring1.material) &&
-          (ring1.material as THREE.MeshBasicMaterial).color.getHex() !== 0xff0033
-        ) {
-          resetBossMaterials(container);
-        }
-      }
+    bossEntity.barrageTimer = (bossEntity.barrageTimer ?? 0) + dt;
+    bossEntity.shockwaveTimer = (bossEntity.shockwaveTimer ?? 0) + dt;
+    if (bossEntity.barrageTimer >= BARRAGE_INTERVAL) {
+      bossEntity.barrageTimer -= BARRAGE_INTERVAL;
+      bossEntity.chargeTimer = CHARGE_DURATION - bossEntity.barrageTimer;
+    } else if ((bossEntity.chargeTimer ?? 0) > 0) {
+      bossEntity.chargeTimer = Math.max(0, (bossEntity.chargeTimer ?? 0) - dt);
+      if (bossEntity.chargeTimer === 0) fireGlitchRing(scene, bossEntity.position);
     }
-
-    // 3. Shockwave Cooldown Check
-    if (bossEntity.shockwaveTimer >= 10.0) {
-      bossEntity.shockwaveTimer = 0;
+    if (bossEntity.shockwaveTimer >= WAVE_INTERVAL) {
+      bossEntity.shockwaveTimer -= WAVE_INTERVAL;
       triggerShockwave(scene, bossEntity.position);
     }
-
-    // Sync transform position, run multiaxial rotations + menacing slow pulse
-    if (bossEntity.transform) {
-      bossEntity.transform.position.copy(bossEntity.position);
-
-      const meshContainer = bossEntity.transform.getObjectByName('mesh_container');
-      const ring1 = bossEntity.transform.getObjectByName('ring1');
-      const ring2 = bossEntity.transform.getObjectByName('ring2');
-      const ring3 = bossEntity.transform.getObjectByName('ring3');
-
-      // Spin the wireframe boxes on different axes
-      if (ring1) {
-        ring1.rotation.x += dt * 0.8;
-        ring1.rotation.y += dt * 0.5;
-      }
-      if (ring2) {
-        ring2.rotation.y -= dt * 0.6;
-        ring2.rotation.z += dt * 0.4;
-      }
-      if (ring3) {
-        ring3.rotation.z -= dt * 0.3;
-        ring3.rotation.x -= dt * 0.7;
-      }
-
-      // Menacing slow pulse (only when not charging/warning-flashing)
-      if (meshContainer && bossEntity.chargeTimer <= 0) {
-        const pulse = 1.0 + Math.sin(gameTime * 2.2) * 0.05;
-        meshContainer.scale.setScalar(pulse);
-      }
-    }
+    syncBossVisuals(bossEntity, gameTime);
 
     // 4. Continuous enemy spawning (every 2.5 seconds)
     if (!bossEntity.spawnTimer) bossEntity.spawnTimer = 0;
     bossEntity.spawnTimer += dt;
 
     if (bossEntity.spawnTimer >= 2.5) {
-      bossEntity.spawnTimer = 0;
+      bossEntity.spawnTimer -= 2.5;
 
-      // Spawn a wave of enemies around the boss
-      const enemies = [EnemyType.VIRUS, EnemyType.VIRUS, EnemyType.GLITCH];
-      for (let i = 0; i < 3; i++) {
-        const angle = Math.random() * Math.PI * 2;
-        const radius = 5 + Math.random() * 3;
-        const x = bossEntity.position.x + Math.cos(angle) * radius;
-        const z = bossEntity.position.z + Math.sin(angle) * radius;
-        const type = enemies[Math.floor(Math.random() * enemies.length)];
-        spawnEnemy(scene, x, z, type);
+      // Summons approach from the boss's side of the arena. Appearing
+      // directly beside a player could deal contact damage during the reveal.
+      const room = Math.min(3, reinforcementRoom());
+      const heading = Math.atan2(
+        bossEntity.position.z - player.position.z,
+        bossEntity.position.x - player.position.x,
+      );
+      for (let i = 0; i < room; i++) {
+        const point = finaleEntrance(player.position, activePilots, 0.5, heading);
+        if (!point) continue;
+        spawnEnemy(
+          scene,
+          point.x,
+          point.z,
+          Math.random() < 1 / 3 ? EnemyType.GLITCH : EnemyType.VIRUS,
+        );
       }
     }
 
@@ -233,7 +226,6 @@ export function FinaleBossSystem(dt: number, scene: THREE.Scene) {
     if (gameTime >= LEVEL_DURATION) {
       dlog('[BOSS] SYSTEM CORRUPTION is retreating...');
       despawnBoss(scene);
-      broadcastGameEvent('victory'); // notify multiplayer clients (no-op in single-player)
       triggerVictory();
     }
   }
@@ -241,20 +233,19 @@ export function FinaleBossSystem(dt: number, scene: THREE.Scene) {
   // C. SHOCKWAVE DAMAGE LOGIC (Runs for any active shockwave)
   // Co-op: the ring damages EVERY living player it passes through, not just the
   // first. Each player is evaluated independently and knocked back on their own.
-  const allPlayers = Array.from(world.with('isPlayer', 'position', 'health'));
-  const shockwaves = Array.from(world.with('isBossShockwave', 'lifeTimer', 'maxLife', 'position'));
-  for (const sw of shockwaves) {
+  if (world.count('isBossShockwave') === 0) return;
+  for (const sw of world.with('isBossShockwave')) {
     if (sw.lifeTimer === undefined || sw.maxLife === undefined) continue;
 
     const age = sw.lifeTimer / sw.maxLife;
-    const currentRadius = age * (sw.shockwaveMaxRadius || 12.0);
+    const currentRadius = age * (sw.shockwaveMaxRadius ?? WAVE_RADIUS);
 
     // Track who this ring has already struck so it hits each player exactly
     // once as it sweeps outward past them (not just the innermost one).
     if (!sw.hitList) sw.hitList = [];
 
-    for (const p of allPlayers) {
-      if (!p.health || p.health.current <= 0) continue; // ghosts pass through
+    for (const p of activePilots) {
+      if (p.away || !p.health || p.health.current <= 0) continue; // ghosts pass through
       if (p.id !== undefined && sw.hitList.includes(p.id)) continue;
 
       const dx = p.position.x - sw.position.x;
@@ -262,53 +253,19 @@ export function FinaleBossSystem(dt: number, scene: THREE.Scene) {
       const dist = Math.sqrt(dx * dx + dz * dz);
       if (Math.abs(dist - currentRadius) >= 0.6) continue;
 
-      const isInvuln =
-        (p.invulnTimer && p.invulnTimer > 0) ||
-        (p.isLocalPlayer &&
-          (uiState.showUpgrade ||
-            uiState.showChestCeremony ||
-            uiState.showProtocolChoice ||
-            uiState.gameState === 'PAUSED' ||
-            (uiState.overloadActive && uiState.selectedCharacter === 'lash')));
-      if (isInvuln) continue;
-
-      const baseDamage = 15;
-      const armor = p.stats?.armor || 0;
-      const actualDamage = Math.max(1, baseDamage - armor);
-
-      p.health.current -= actualDamage;
-      p.invulnTimer = 0.8;
-      p.hitFlashTimer = 0.15;
-      if (p.id !== undefined) sw.hitList.push(p.id);
-
-      // Local player feels it now; a remote player's client is notified so the
-      // shockwave hits feel identical there (host doesn't flash for teammates).
-      if (p.isLocalPlayer) {
-        playHurt();
-        haptics.hit();
-        uiState.damageFlash++;
-        spawnDamageNumber(p.position, actualDamage, 'player');
-        if (!p.knockback) p.knockback = new THREE.Vector3();
-        p.knockback.add(new THREE.Vector3(dx, 0, dz).normalize().multiplyScalar(10));
-      } else if (uiState.isHost && p.connectionId) {
-        sendDirectEvent(p.connectionId, 'player-hit', {
-          d: Math.round(actualDamage),
-          t: 0.5,
-          kx: Math.round(dx * 100) / 100,
-          kz: Math.round(dz * 100) / 100,
-          ks: 10,
-        });
-      }
+      if (hitPlayer(p, 15, 0.8, dx, dz, 10, 'wave') && p.id !== undefined) sw.hitList.push(p.id);
     }
   }
 }
 
 /** Nearest player with HP > 0 to a point, or null if the whole party is down. */
-function nearestLivingPlayer(pos: THREE.Vector3): any {
-  let best: any = null;
+function nearestLivingPlayer(pos: THREE.Vector3): Entity | null {
+  activePilots.length = 0;
+  let best: Entity | null = null;
   let bestSq = Infinity;
   for (const p of world.with('isPlayer', 'position', 'health')) {
-    if (!p.health || p.health.current <= 0) continue;
+    if (p.away || !p.health || p.health.current <= 0) continue;
+    activePilots.push(p);
     const dx = p.position.x - pos.x;
     const dz = p.position.z - pos.z;
     const d = dx * dx + dz * dz;
@@ -372,7 +329,7 @@ export function buildBossGroup(): THREE.Group {
     pivot.name = `pivot_${idx}`;
     pivot.rotation.set(rot[0], rot[1], rot[2]);
 
-    const plateMesh = new THREE.Mesh(plateGeo, plateMat.clone());
+    const plateMesh = new THREE.Mesh(plateGeo, plateMat);
     plateMesh.name = `plateMesh_${idx}`;
     plateMesh.position.set(0, 0, BOSS_SIZE * 0.22); // base distance
     pivot.add(plateMesh);
@@ -446,22 +403,64 @@ export function buildBossGroup(): THREE.Group {
   shadow.name = 'shadow';
   group.add(shadow);
 
+  // Warnings are outside mesh_container so hit flashes never replace their
+  // materials. The dashes preview the exact twelve lanes of the next volley.
+  const warnings = new THREE.Group();
+  warnings.position.y = -0.41;
+  const points = new Float32Array(BOLT_COUNT * 6);
+  for (let i = 0; i < BOLT_COUNT; i++) {
+    const angle = (i * Math.PI * 2) / BOLT_COUNT;
+    const x = Math.cos(angle),
+      z = Math.sin(angle);
+    const offset = i * 6;
+    points[offset] = x * BOLT_OFFSET;
+    points[offset + 2] = z * BOLT_OFFSET;
+    points[offset + 3] = x * (BOLT_OFFSET + BOLT_SPEED * 2.5);
+    points[offset + 5] = z * (BOLT_OFFSET + BOLT_SPEED * 2.5);
+  }
+  const lines = new THREE.BufferGeometry();
+  lines.setAttribute('position', new THREE.BufferAttribute(points, 3));
+  const paths = new THREE.LineSegments(
+    lines,
+    new THREE.LineDashedMaterial({
+      color: 0xff674d,
+      transparent: true,
+      depthWrite: false,
+      dashSize: 0.72,
+      gapSize: 0.35,
+    }),
+  );
+  paths.computeLineDistances();
+  paths.name = 'barrageWarning';
+  paths.visible = false;
+  const wave = new THREE.Mesh(
+    new THREE.RingGeometry(WAVE_RADIUS - 0.12, WAVE_RADIUS, 80),
+    new THREE.MeshBasicMaterial({
+      color: 0xd185ff,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    }),
+  );
+  wave.rotation.x = -Math.PI / 2;
+  wave.name = 'shockwaveWarning';
+  wave.visible = false;
+  warnings.add(paths, wave);
+  group.add(warnings);
+  visuals.set(group, { time: 0, lead: 0, container, ring1, ring2, ring3, warnings, paths, wave });
   return group;
 }
 
 // --- SPAWN BOSS (host / single-player authority) ---
-function spawnBoss(scene: THREE.Scene, nearX: number, nearZ: number) {
-  // Spawn at edge of screen
-  const angle = Math.random() * Math.PI * 2;
-  const x = nearX + Math.cos(angle) * 20;
-  const z = nearZ + Math.sin(angle) * 20;
+function spawnBoss(scene: THREE.Scene, anchor: THREE.Vector3) {
+  const site = finaleEntrance(anchor, activePilots, BOSS_CLEARANCE);
+  if (!site) return false;
+  const { x, z } = site;
 
   const group = buildBossGroup();
-  group.position.set(x, 0, z);
+  group.position.set(x, 0.5, z);
   scene.add(group);
 
-  // ENTRANCE: heavy rumble + boom so the spawn is felt, not just seen
-  addTrauma(0.8);
   playExplosion();
 
   bossEntity = world.add({
@@ -474,20 +473,13 @@ function spawnBoss(scene: THREE.Scene, nearX: number, nearZ: number) {
     spawnTimer: 0,
     chargeTimer: 0, // Ensure chargeTimer is initialized
   });
-
-  // Create Rapier rigid body for the boss
-  if (isRapierInitialized() && bossEntity.id !== undefined) {
-    const radius = BOSS_SIZE * 0.35; // Appropriate collision radius
-    const { rigidBody, collider } = createDynamicBody(x, z, radius, bossEntity.id);
-    bossEntity.rigidBody = rigidBody;
-    bossEntity.collider = collider;
-  }
+  return true;
 }
 
 // --- CLIENT BOSS MIRROR ---
 // Visual-only boss representation on a multiplayer client. The host owns the boss
 // simulation; the client just renders its model and tracks its synced health so the
-// boss bar and on-screen body stay in sync. No physics body (host is authoritative).
+// boss bar and on-screen body stay in sync.
 /**
  * Spawn a visual-only boss entity on a multiplayer client for rendering.
  *
@@ -506,7 +498,7 @@ export function spawnClientBoss(
   hpMax: number,
 ) {
   const group = buildBossGroup();
-  group.position.set(x, 0, z);
+  group.position.set(x, 0.5, z);
   scene.add(group);
 
   return world.add({
@@ -527,66 +519,37 @@ export function spawnClientBoss(
  * @param {Entity} entity - the boss entity to remove
  */
 export function removeClientBoss(scene: THREE.Scene, entity: Entity) {
-  if (entity.transform) scene.remove(entity.transform);
+  const group = entity.transform;
+  if (group) {
+    scene.remove(group);
+    // The boss owns its rig. Plates and spikes share resources.
+    const resources = new Set<THREE.BufferGeometry | THREE.Material>();
+    group.traverse((child) => {
+      if (!(child instanceof THREE.Mesh || child instanceof THREE.LineSegments)) return;
+      resources.add(child.geometry);
+      const mat = child.material;
+      if (mat instanceof THREE.Material) resources.add(mat);
+    });
+    for (const resource of resources) resource.dispose();
+    visuals.delete(group);
+  }
   world.remove(entity);
 }
 
-function resetBossMaterials(container: THREE.Object3D) {
-  const innerCore = container.getObjectByName('innerCore') as THREE.Mesh | undefined;
-  const platesGroup = container.getObjectByName('platesGroup');
-  const ring1 = container.getObjectByName('ring1') as THREE.Mesh | undefined;
-  const ring2 = container.getObjectByName('ring2') as THREE.Mesh | undefined;
-  const ring3 = container.getObjectByName('ring3') as THREE.Mesh | undefined;
-
-  if (innerCore && innerCore.material && !Array.isArray(innerCore.material)) {
-    const mat = innerCore.material as THREE.MeshStandardMaterial;
-    if (mat.color) mat.color.setHex(0xff0000);
-    if (mat.emissive) mat.emissive.setHex(0xff0000);
-  }
-  if (platesGroup) {
-    platesGroup.traverse((child) => {
-      if (child instanceof THREE.Mesh && child.material && !Array.isArray(child.material)) {
-        const mat = child.material as THREE.MeshStandardMaterial;
-        if (mat.color) mat.color.setHex(0x111111);
-        if (mat.emissive) mat.emissive.setHex(0x000000);
-      }
-    });
-  }
-  if (ring1 && ring1.material && !Array.isArray(ring1.material)) {
-    const mat = ring1.material as THREE.MeshBasicMaterial;
-    if (mat.color) mat.color.setHex(0xff0033);
-  }
-  if (ring2 && ring2.material && !Array.isArray(ring2.material)) {
-    const mat = ring2.material as THREE.MeshBasicMaterial;
-    if (mat.color) mat.color.setHex(0xff6600);
-  }
-  if (ring3 && ring3.material && !Array.isArray(ring3.material)) {
-    const mat = ring3.material as THREE.MeshBasicMaterial;
-    if (mat.color) mat.color.setHex(0xff00aa);
-  }
-}
-
 // --- DESPAWN BOSS ---
-/** Full reset for a no-reload restart: forget the boss and re-arm the spawn. */
 export function resetFinaleBoss(scene: THREE.Scene): void {
+  bossEntity ??= world.with('isBoss').first ?? null;
   despawnBoss(scene);
-  bossSpawned = false;
+  resetBoss();
 }
 
 function despawnBoss(scene: THREE.Scene) {
-  if (bossEntity) {
-    if (bossEntity.transform) scene.remove(bossEntity.transform);
-    if (bossEntity.rigidBody) {
-      removeBody(bossEntity.rigidBody);
-      bossEntity.rigidBody = undefined;
-      bossEntity.collider = undefined;
-    }
-    world.remove(bossEntity);
-    bossEntity = null;
-  }
+  if (!bossEntity) return;
+  removeClientBoss(scene, bossEntity);
+  bossEntity = null;
 }
 
-const shockwaveGeo = new THREE.RingGeometry(0.1, 0.2, 32);
+const shockwaveGeo = new THREE.RingGeometry(0.18, 0.2, 72);
 
 /**
  * Fire a ring of glitch projectiles outward from a point (boss barrage attack).
@@ -595,20 +558,19 @@ const shockwaveGeo = new THREE.RingGeometry(0.1, 0.2, 32);
  * @param {THREE.Vector3} pos - center position of the ring
  */
 export function fireGlitchRing(scene: THREE.Scene, pos: THREE.Vector3) {
-  const count = 12;
-  const speed = 12.0;
-  const bulletColor = 0xff3333;
-
-  for (let i = 0; i < count; i++) {
-    const angle = (i / count) * Math.PI * 2;
-    const dir = new THREE.Vector3(Math.cos(angle), 0, Math.sin(angle));
-
-    const x = pos.x + dir.x * 1.5;
-    const z = pos.z + dir.z * 1.5;
-    const vx = dir.x * speed;
-    const vz = dir.z * speed;
-
-    spawnEnemyProjectile(scene, x, z, vx, vz, 12, bulletColor);
+  for (let i = 0; i < BOLT_COUNT; i++) {
+    const angle = (i / BOLT_COUNT) * Math.PI * 2;
+    const dx = Math.cos(angle),
+      dz = Math.sin(angle);
+    spawnEnemyProjectile(
+      scene,
+      pos.x + dx * BOLT_OFFSET,
+      pos.z + dz * BOLT_OFFSET,
+      dx * BOLT_SPEED,
+      dz * BOLT_SPEED,
+      12,
+      0xff3333,
+    );
   }
 }
 
@@ -618,11 +580,10 @@ export function fireGlitchRing(scene: THREE.Scene, pos: THREE.Vector3) {
  * @param {THREE.Scene} scene - the Three.js scene to add the shockwave visual to
  * @param {THREE.Vector3} pos - center position of the shockwave
  */
-export function triggerShockwave(scene: THREE.Scene, pos: THREE.Vector3) {
-  // Holographic purple basic wireframe material
+export function triggerShockwave(scene: THREE.Scene, pos: THREE.Vector3, quiet = false) {
   const mat = new THREE.MeshBasicMaterial({
-    color: 0x8800ff,
-    wireframe: true,
+    color: 0xd185ff,
+    depthWrite: false,
     transparent: true,
     opacity: 0.8,
     side: THREE.DoubleSide,
@@ -634,19 +595,17 @@ export function triggerShockwave(scene: THREE.Scene, pos: THREE.Vector3) {
   mesh.position.y = 0.1; // lie flat slightly above ground
   scene.add(mesh);
 
-  // Play a sound or trauma
-  addTrauma(0.5);
-  playExplosion();
+  if (!quiet) playExplosion();
 
-  world.add({
+  return world.add({
     isBossShockwave: true,
     isParticle: true,
-    position: pos.clone(),
+    position: mesh.position,
     velocity: new THREE.Vector3(0, 0, 0),
     transform: mesh,
     lifeTimer: 0,
-    maxLife: 2.5,
-    shockwaveMaxRadius: 12.0,
-    ringGrow: 12.0 / 0.2 - 1, // grow from scale 1 (0.2 radius) to scale 60 (12.0 radius)
+    maxLife: WAVE_LIFETIME,
+    shockwaveMaxRadius: WAVE_RADIUS,
+    ringGrow: WAVE_RADIUS / 0.2 - 1,
   });
 }

@@ -1,12 +1,6 @@
 /**
- * WeaponRegistry - Comprehensive cyberpunk weapon library
- *
- * 10 base weapons with 10 evolutions:
- * - Directional: Monowire Lash, Smart Rail Needles
- * - AoE: EMP Pulse Node, Cryo-Foam Disperser
- * - Orbital: Drone Halo, Photon Blades
- * - Global: Signal Hijacker, Orbital Kill Ping
- * - High-Risk: Overclock Engine, Memory Leak
+ * Weapon catalogue for the 17 starting and draftable weapons and their
+ * evolutions. The same level curves drive combat, card previews and co-op.
  */
 
 // --- WEAPON DEFINITION ---
@@ -142,10 +136,12 @@ export const WEAPONS: Record<string, WeaponDef> = {
   emp_pulse_node: {
     id: 'emp_pulse_node',
     name: 'EMP PULSE NODE',
-    description: 'Periodic shockwave. Stuns enemies.',
+    description: 'Stuns nearby enemies as soon as they enter range.',
     category: 'aoe',
-    baseDamage: 3,
-    baseCooldown: 1.5,
+    // Trade damage per hit for a faster pulse as the pilot moves into a pack.
+    // At level 8 the radius is 7.488, still below Blackout Field's 7.6.
+    baseDamage: 6,
+    baseCooldown: 0.72,
     baseProjectiles: 1,
     baseSpeed: 0,
     baseLifetime: 0.3,
@@ -153,8 +149,8 @@ export const WEAPONS: Record<string, WeaponDef> = {
     baseArea: 2.5,
     baseKnockback: 2,
     baseSpread: 360,
-    explodeRadius: 2.5,
-    levelBonuses: { damage: 0.5, area: 0.12, cooldown: 0.02 },
+    explodeRadius: 4.8,
+    levelBonuses: { damage: 0.5, area: 0.08 },
     maxLevel: 8,
     visualStyle: 'ORB',
     color: 0x6666ff, // Electric blue pulse
@@ -200,7 +196,7 @@ export const WEAPONS: Record<string, WeaponDef> = {
     category: 'orbit',
     baseDamage: 8,
     baseCooldown: 0.5,
-    baseProjectiles: 2,
+    baseProjectiles: 3,
     baseSpeed: 8,
     baseLifetime: 999,
     basePierce: 999,
@@ -279,7 +275,7 @@ export const WEAPONS: Record<string, WeaponDef> = {
     description: 'Delayed strike from above.',
     category: 'global',
     baseDamage: 25,
-    baseCooldown: 2.5,
+    baseCooldown: 2.15,
     baseProjectiles: 1,
     baseSpeed: 80,
     baseLifetime: 0.3,
@@ -287,12 +283,12 @@ export const WEAPONS: Record<string, WeaponDef> = {
     baseArea: 1.5,
     baseKnockback: 15,
     baseSpread: 0,
-    explodeRadius: 2.5,
+    explodeRadius: 3,
     levelBonuses: { damage: 4, area: 0.1, cooldown: 0.02 },
     projectileMilestones: [5, 8],
     maxLevel: 8,
     visualStyle: 'BOLT',
-    color: 0xff2222, // Red targeting laser
+    color: 0xffe57b,
     bulletWidth: 0.4,
     bulletLength: 4.0, // Tall strike from above
     evolvesInto: 'saturation_strike',
@@ -590,11 +586,11 @@ export const WEAPONS: Record<string, WeaponDef> = {
   blackout_field: {
     id: 'blackout_field',
     name: 'BLACKOUT FIELD',
-    description: 'Constant suppression aura.',
+    description: 'Rapid pulses keep a wide area stunned.',
     category: 'aoe',
     isEvolved: true,
-    baseDamage: 8,
-    baseCooldown: 0.8,
+    baseDamage: 14,
+    baseCooldown: 0.7,
     baseProjectiles: 1,
     baseSpeed: 0,
     baseLifetime: 0.5,
@@ -602,7 +598,7 @@ export const WEAPONS: Record<string, WeaponDef> = {
     baseArea: 4.0,
     baseKnockback: 1,
     baseSpread: 360,
-    explodeRadius: 4.0,
+    explodeRadius: 7.6,
     levelBonuses: {},
     maxLevel: 1,
     visualStyle: 'ORB',
@@ -626,7 +622,7 @@ export const WEAPONS: Record<string, WeaponDef> = {
     baseArea: 2.5,
     baseKnockback: 0,
     baseSpread: 360,
-    explodeRadius: 3.0,
+    explodeRadius: 3.5,
     levelBonuses: {},
     maxLevel: 1,
     visualStyle: 'ORB',
@@ -638,12 +634,12 @@ export const WEAPONS: Record<string, WeaponDef> = {
   swarm_intelligence: {
     id: 'swarm_intelligence',
     name: 'SWARM INTELLIGENCE',
-    description: 'Drones seek densest enemy zones.',
+    description: 'Seven drones chase the largest nearby swarm.',
     category: 'orbit',
     isEvolved: true,
-    baseDamage: 15,
+    baseDamage: 19,
     baseCooldown: 0.3,
-    baseProjectiles: 6,
+    baseProjectiles: 7,
     baseSpeed: 12,
     baseLifetime: 999,
     basePierce: 999,
@@ -710,11 +706,11 @@ export const WEAPONS: Record<string, WeaponDef> = {
   saturation_strike: {
     id: 'saturation_strike',
     name: 'SATURATION STRIKE',
-    description: 'Marks entire screen for bombardment.',
+    description: 'Calls five staggered strikes on nearby groups.',
     category: 'global',
     isEvolved: true,
-    baseDamage: 40,
-    baseCooldown: 4.0,
+    baseDamage: 55,
+    baseCooldown: 2.1,
     baseProjectiles: 5,
     baseSpeed: 100,
     baseLifetime: 0.4,
@@ -722,11 +718,11 @@ export const WEAPONS: Record<string, WeaponDef> = {
     baseArea: 2.0,
     baseKnockback: 20,
     baseSpread: 360,
-    explodeRadius: 3.5,
+    explodeRadius: 5.25,
     levelBonuses: {},
     maxLevel: 1,
     visualStyle: 'BOLT',
-    color: 0xff0000,
+    color: 0x56ffe5,
     bulletWidth: 0.4,
     bulletLength: 4.0,
   },
@@ -785,7 +781,7 @@ export const WEAPONS: Record<string, WeaponDef> = {
     description: 'Shells collapse into pulling singularities.',
     category: 'global',
     isEvolved: true,
-    baseDamage: 30,
+    baseDamage: 40,
     baseCooldown: 1.6,
     baseProjectiles: 2,
     baseSpeed: 16,
@@ -794,7 +790,7 @@ export const WEAPONS: Record<string, WeaponDef> = {
     baseArea: 2.2,
     baseKnockback: 24,
     baseSpread: 40,
-    explodeRadius: 4.5,
+    explodeRadius: 5.4,
     levelBonuses: {},
     maxLevel: 1,
     visualStyle: 'ORB',
@@ -857,7 +853,7 @@ export const WEAPONS: Record<string, WeaponDef> = {
     description: 'Mines split into smaller mines on detonation.',
     category: 'aoe',
     isEvolved: true,
-    baseDamage: 20,
+    baseDamage: 24,
     baseCooldown: 1.0,
     baseProjectiles: 4,
     baseSpeed: 7,
@@ -866,7 +862,7 @@ export const WEAPONS: Record<string, WeaponDef> = {
     baseArea: 1.5,
     baseKnockback: 16,
     baseSpread: 360,
-    explodeRadius: 3.0,
+    explodeRadius: 3.8,
     levelBonuses: {},
     maxLevel: 1,
     visualStyle: 'SHARD',
@@ -878,7 +874,7 @@ export const WEAPONS: Record<string, WeaponDef> = {
   resonance_storm: {
     id: 'resonance_storm',
     name: 'RESONANCE STORM',
-    description: 'Javelins echo endlessly between enemies.',
+    description: 'Javelins bounce between enemies until they expire.',
     category: 'directional',
     isEvolved: true,
     baseDamage: 16,
@@ -902,7 +898,7 @@ export const WEAPONS: Record<string, WeaponDef> = {
   heap_overflow: {
     id: 'heap_overflow',
     name: 'HEAP OVERFLOW',
-    description: 'Burst damage stacks indefinitely.',
+    description: 'Each hit adds damage to the target’s death burst.',
     category: 'global',
     isEvolved: true,
     baseDamage: 12,
@@ -958,6 +954,25 @@ export function getWeaponStatsAtLevel(
   const area = Math.round(def.baseArea * (1 + areaBonus) * 100) / 100;
 
   return { damage, cooldown, projectiles, pierce, area };
+}
+
+/** Compare the two actual ranks. Fractional base damage accumulates across
+ * upgrades, even if a particular hit rounds down after pilot modifiers. */
+export function weaponUpgradeText(id: string, level: number) {
+  const current = getWeaponStatsAtLevel(id, level);
+  const next = getWeaponStatsAtLevel(id, level + 1);
+  if (!current || !next) return '';
+  const changes: string[] = [];
+  if (next.damage > current.damage)
+    changes.push('+' + Number((next.damage - current.damage).toFixed(2)) + ' base damage');
+  if (next.projectiles > current.projectiles)
+    changes.push('+' + (next.projectiles - current.projectiles) + ' shot');
+  if (next.pierce > current.pierce) changes.push('+' + (next.pierce - current.pierce) + ' pierce');
+  if (next.area > current.area)
+    changes.push('+' + Math.round((next.area / current.area - 1) * 100) + '% area');
+  if (next.cooldown < current.cooldown)
+    changes.push('−' + Math.round((1 - next.cooldown / current.cooldown) * 100) + '% cooldown');
+  return changes.join(', ');
 }
 
 export function canLevelUp(weaponId: string, currentLevel: number): boolean {

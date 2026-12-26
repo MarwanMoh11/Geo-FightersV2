@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { uiState } from '../../core/UIState.svelte';
+
   /**
    * Animated mini-demos for the breach games — "show, don't tell".
    *
@@ -27,7 +29,7 @@
       <span class="stick-knob"></span>
       <span class="finger move-finger"></span>
       <span class="ship-dot"></span>
-      <span class="cue move-cue">DRAG</span>
+      <span class="cue move-cue">{uiState.usingGamepad ? 'STICK' : 'DRAG'}</span>
     </div>
   {:else if game === 'crack'}
     <!-- Needle sweeps the dial; the finger taps as it crosses the lit arc. -->
@@ -43,7 +45,7 @@
       </svg>
       <span class="ripple crack-ripple"></span>
       <span class="finger crack-finger"></span>
-      <span class="cue crack-cue">TAP</span>
+      <span class="cue crack-cue">{uiState.usingGamepad ? 'A' : 'TAP'}</span>
     </div>
   {:else if game === 'cascade'}
     <!-- Three glyphs light in order, then the finger repeats them. -->
@@ -87,7 +89,7 @@
         <span class="chaser"></span>
       </div>
       <span class="swipe"></span>
-      <span class="cue runner-cue">SWIPE</span>
+      <span class="cue runner-cue">{uiState.usingGamepad ? 'D-PAD' : 'SWIPE'}</span>
     </div>
   {/if}
 </div>

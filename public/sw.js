@@ -1,127 +1,95 @@
-/* GeoFighters service worker — app-shell + runtime caching for offline play.
- *
- * CACHE_VERSION is stamped by the build (see the stamp-sw plugin in
- * vite.config.ts, which rewrites __BUILD_ID__ in dist/sw.js). It used to be a
- * hand-maintained constant, which meant it never actually changed: the
- * activate handler only deletes caches whose NAME differs, so RUNTIME_CACHE
- * survived every deploy. Two consequences, both real:
- *
- *   1. The runtime cache grew without bound. Each deploy adds a new set of
- *      content-hashed chunks and the superseded ones were never evicted —
- *      megabytes per deploy, accumulating on the player's device until the
- *      browser evicted the whole origin under storage pressure.
- *   2. Stable-URL assets went stale. Hashed JS/CSS is safe (a new build means
- *      a new URL, so a cache miss), but everything served at a fixed path —
- *      /textures/**, /icons/**, manifest — is stale-while-revalidate. Change
- *      one and the next visit still paints the OLD file, updating only the
- *      visit after that. That is a genuinely confusing bug to chase while
- *      iterating, because the code is right and the screen disagrees.
- *
- * A per-build id fixes both: old caches are purged on activate, and the first
- * request for a stable-URL asset after a deploy is a miss that goes to network.
- *
- * The literal below is the DEV fallback — unstamped, it just means the dev
- * server reuses one namespace, which is what you want while iterating.
- */
-const CACHE_VERSION = 'geofighters-__BUILD_ID__';
-const SHELL_CACHE = `${CACHE_VERSION}-shell`;
-const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
+/* Vite stamps one complete, immutable offline release into this worker. */
+const ROOT = new URL(self.registration.scope);
+const INDEX = new URL('index.html', ROOT);
+const PREFIX = `geofighters:${encodeURIComponent(ROOT.href)}:`;
+const CACHE = PREFIX + '__BUILD_ID__';
+const FILES = ['__PRECACHE_ASSETS__'];
+const ASSETS = new Set(FILES.map((path) => new URL(path, ROOT).href));
 
-// Minimal app shell — hashed JS/CSS are picked up at runtime (stale-while-revalidate).
-// Paths are relative to this script's own URL, not to the origin root. The
-// build is served from '/' on Netlify, from '/Geo-FightersV2/' on GitHub
-// Pages, and from a nested path on the game portals vite.config.ts already
-// targets with base: './'. An absolute '/' here 404s everywhere but the first
-// of those — and because addAll() rejects as a unit, one missing entry means
-// install fails and the worker never activates, taking offline play with it.
-const SHELL_ASSETS = [
-  './',
-  './index.html',
-  './manifest.webmanifest',
-  './favicon.svg',
-  './icons/favicon-32.png',
-  './icons/icon-192.png',
-  './icons/icon-512.png',
-  './icons/apple-touch-icon.png',
-];
-
-// Same reason: the offline shell has to be addressed the way it was cached.
-const SHELL_URL = new URL('./index.html', self.location).href;
-const ROOT_URL = new URL('./', self.location).href;
+function isGamePage(url) {
+  return (
+    url.origin === ROOT.origin &&
+    (url.pathname === ROOT.pathname || url.pathname === INDEX.pathname)
+  );
+}
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches
-      .open(SHELL_CACHE)
-      .then((cache) => cache.addAll(SHELL_ASSETS))
-      .then(() => self.skipWaiting()),
+  // addAll is atomic. A missing chunk leaves the currently working version
+  // in charge. Never activate an update in the middle of a run.
+  const requests = [...ASSETS].map(
+    (url) =>
+      new Request(url, {
+        mode: 'same-origin',
+        cache: 'no-cache',
+      }),
   );
+  event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(requests)));
 });
+
+// The 1.0 worker used a build timestamp without an application scope.
+// Match both shell URLs before reclaiming its cache pair on a shared origin.
+async function retireLegacyShells(keys) {
+  for (const name of keys) {
+    if (!/^geofighters-1\.0\.0-[a-z0-9]+-shell$/.test(name)) continue;
+    const shell = await caches.open(name);
+    if (!(await shell.match(ROOT.href)) || !(await shell.match(INDEX.href))) continue;
+    const runtime = name.slice(0, -5) + 'runtime';
+    if (keys.includes(runtime)) {
+      const entries = await (await caches.open(runtime)).keys();
+      if (entries.some((entry) => !entry.url.startsWith(ROOT.href))) continue;
+      await caches.delete(runtime);
+    }
+    await caches.delete(name);
+  }
+}
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches
-      .keys()
-      .then((keys) =>
-        Promise.all(
-          keys.filter((k) => k !== SHELL_CACHE && k !== RUNTIME_CACHE).map((k) => caches.delete(k)),
-        ),
-      )
-      .then(() => self.clients.claim()),
+    (async () => {
+      const keys = await caches.keys();
+      await Promise.all(
+        keys
+          .filter((key) => key.startsWith(PREFIX) && key !== CACHE)
+          .map((key) => caches.delete(key)),
+      );
+      // An inaccessible old cache should never prevent a fresh installation.
+      await retireLegacyShells(keys).catch(() => {});
+      await self.clients.claim();
+    })(),
   );
 });
 
-// Let the page trigger an immediate update.
+// Only the menu asks for an immediate update. Keep the old release available
+// if a second window might still be playing it.
 self.addEventListener('message', (event) => {
-  if (event.data === 'SKIP_WAITING') self.skipWaiting();
+  const source = event.source;
+  if (event.data !== 'SKIP_WAITING' || !source?.url || !isGamePage(new URL(source.url))) return;
+  event.waitUntil(
+    (async () => {
+      const tabs = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      if (tabs.some((tab) => tab.id !== source.id && isGamePage(new URL(tab.url)))) {
+        source.postMessage('UPDATE_BLOCKED');
+        return;
+      }
+      await self.skipWaiting();
+    })(),
+  );
 });
-
-// Same-origin only. Fonts used to be an exception here, back when they came
-// from fonts.googleapis.com / fonts.gstatic.com; they are bundled now, so they
-// arrive on our own origin and need no special case.
-function isCacheableAsset(url) {
-  return url.origin === self.location.origin;
-}
 
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
-
   const url = new URL(request.url);
-
-  // Never intercept websocket / socket.io traffic.
-  if (url.pathname.includes('/socket.io')) return;
-
-  // Navigation requests: network-first, fall back to cached shell (offline).
-  if (request.mode === 'navigate') {
-    event.respondWith(
-      fetch(request)
-        .then((response) => {
-          const copy = response.clone();
-          caches.open(SHELL_CACHE).then((cache) => cache.put(SHELL_URL, copy));
-          return response;
-        })
-        .catch(() => caches.match(SHELL_URL).then((r) => r || caches.match(ROOT_URL))),
-    );
-    return;
-  }
-
-  if (!isCacheableAsset(url)) return;
-
-  // Static assets: stale-while-revalidate.
+  // Launch parameters (install source, party codes) belong to the page, never
+  // the cache key. All other requests must match a build asset exactly.
+  const page = request.mode === 'navigate' && isGamePage(url);
+  const key = page ? ROOT.href : url.href;
+  if (!ASSETS.has(key) || (!page && key === ROOT.href)) return;
   event.respondWith(
-    caches.open(RUNTIME_CACHE).then((cache) =>
-      cache.match(request).then((cached) => {
-        const network = fetch(request)
-          .then((response) => {
-            if (response && response.status === 200 && response.type !== 'opaque') {
-              cache.put(request, response.clone());
-            }
-            return response;
-          })
-          .catch(() => cached);
-        return cached || network;
-      }),
-    ),
+    caches
+      .open(CACHE)
+      .then((cache) => cache.match(key))
+      .catch(() => undefined)
+      .then((hit) => hit || fetch(request)),
   );
 });

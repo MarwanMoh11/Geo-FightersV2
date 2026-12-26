@@ -538,8 +538,7 @@ const TOWER_CHANNEL = 1.6;
 const LOCKS_NEEDED = 3;
 
 function makeUplink(ctx: DiveCtx): DiveVerb {
-  // Fixed triangle so the towers line up with the relay scene's antenna
-  // silhouettes — the landmark and the objective are the same object.
+  // Match the triangle of antenna pads etched into the relay deck.
   const towers = [0, 1, 2].map((i) => {
     const a = Math.PI / 2 + (i * Math.PI * 2) / 3;
     return createMarker(ctx.scene, {
@@ -597,7 +596,7 @@ function makeUplink(ctx: DiveCtx): DiveVerb {
         // Always hand the player the tower they are furthest from: every leg
         // is a real crossing with the pack on their back.
         const next = furthestFrom(
-          towers.filter((t) => t !== active),
+          towers.filter((t) => t.state !== 'done'),
           c.px,
           c.pz,
         );

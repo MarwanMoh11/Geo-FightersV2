@@ -1,25 +1,28 @@
-import { world } from '../core/world';
+import { debugFlag, MAX_MODE } from '../core/debug';
+import { areFlashesReduced, isMotionReduced } from '../core/SettingsManager';
+import { publishInstances } from '../core/instances';
+import { choosing } from './CombatPlayers';
+import { renderVault } from './vaultArt';
+import { markFireLanes, publishFireLanes } from './fireLanes';
+import { world, type Entity } from '../core/world';
 import * as THREE from 'three';
 import { uiState } from '../core/UIState.svelte.ts';
+import { EnemyType } from '../core/enemyTypes';
 import {
-  EnemyType,
   cachedEnemyGeometries,
   getEnemySolidMaterial,
   getEnemyGlowMaterial,
-  getEnemyWireMaterial,
   pregenerateAllEnemyGeometries,
-} from '../core/factories';
-
-const hitFlashMaterial = new THREE.MeshBasicMaterial({
-  color: 0xff4444,
-});
+} from '../core/enemyModels';
 
 let time = 0;
 
-// Instanced meshes for enemies & shadows to optimize draw calls
-const enemySolidInstances = new Map<string, THREE.InstancedMesh>();
-const enemyGlowInstances = new Map<string, THREE.InstancedMesh>();
-const enemyWireInstances = new Map<string, THREE.InstancedMesh>();
+interface HordeBatch {
+  solid: THREE.InstancedMesh;
+  glow?: THREE.InstancedMesh;
+  count: number;
+}
+const batches = new Map<EnemyType, HordeBatch>();
 let shadowInstances: THREE.InstancedMesh | null = null;
 
 // Ground aura ring under elites/minibosses: one instanced mesh total,
@@ -35,17 +38,12 @@ const ELITE_AURA_COLORS: Partial<Record<EnemyType, number>> = {
   [EnemyType.OVERSEER]: 0xaa44ff,
 };
 
-// Per-type instanced-mesh capacity. Was 500; raised alongside the +50%
-// horde scaling (TimelineSpawner MAX_ENEMIES 400->600) so a wave-pool that
-// weights heavily toward one type can't silently stop rendering enemies
-// past this count while they're still alive and counted (see the count <
-// MAX_ENEMY_INSTANCES guard below).
+// The normal horde is capped at 2,500 + 150 formation slots. Even a
+// single-type wave fits without losing visible or collidable enemies.
 const MAX_ENEMY_INSTANCES = 3000;
 
-const _white = new THREE.Color(0xffffff);
-
 // Per-frame enemy list (materialized once for the instanced loop)
-const _renderEnemies: any[] = [];
+const _renderEnemies: Entity[] = [];
 
 // --- ?enemydebug: on-screen readout of the enemy render pipeline (temporary) ---
 // Add ?enemydebug to the URL to overlay live enemy-render state on the phone:
@@ -53,8 +51,7 @@ const _renderEnemies: any[] = [];
 // visibility, the first enemy's real position vs its instance-matrix position
 // (to catch "all stuck at origin"), the GPU backend, and any error thrown while
 // rendering the horde. Costs nothing without the flag.
-const ENEMY_DBG =
-  typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('enemydebug');
+const ENEMY_DBG = debugFlag('enemydebug');
 let _dbgEl: HTMLDivElement | null = null;
 let _dbgErr = '';
 let _dbgAcc = 0;
@@ -69,119 +66,79 @@ function gpuBackend(): string {
   }
 }
 
-// Dynamic detail thresholds: wire overlay and blob shadows are the first
-// things to go when the horde gets huge (matrix writes scale with count).
-const WIRE_DETAIL_MAX = 700;
 const SHADOW_DETAIL_MAX = 900;
-
-/**
- * Create the solid/glow/wire InstancedMeshes for one enemy type (once) and add
- * them to the scene. Extracted so the render loop and the load-time pre-warm
- * share one code path.
- *
- * Phase 1.99: the first time a type's InstancedMesh is drawn, WebGL compiles
- * its (heavy, instanced, shadow-casting MeshStandardMaterial) shader program
- * synchronously on the main thread — a 10-40ms stall. Doing this lazily meant
- * a hitch every time a NEW enemy type first appeared mid-run (first FIREWALL
- * at 3:00, each elite on its schedule). prewarmEnemyMeshes() runs this for all
- * types at load so the compile happens on the loading screen instead.
- */
-function ensureEnemyTypeMeshes(type: EnemyType, scene: THREE.Scene): void {
-  // If the geometry cache was never populated (e.g. mobile prewarm failed or
-  // was skipped), lazily regenerate it here so the game doesn't render empty.
-  if (cachedEnemyGeometries.size === 0) {
-    pregenerateAllEnemyGeometries();
+function makeBatch(
+  name: string,
+  geometry: THREE.BufferGeometry,
+  material: THREE.Material,
+  size: number,
+  colored = true,
+) {
+  const mesh = new THREE.InstancedMesh(geometry, material, size);
+  mesh.name = name;
+  mesh.count = 0;
+  mesh.frustumCulled = false;
+  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  if (colored) {
+    // Allocate before shader compilation. Every live slot is filled before draw.
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(3 * size), 3);
+    mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
   }
-
-  const geomData = cachedEnemyGeometries.get(type);
-  if (!geomData) return;
-
-  if (!enemySolidInstances.get(type)) {
-    const solidMesh = new THREE.InstancedMesh(
-      geomData.solid,
-      getEnemySolidMaterial(type),
-      MAX_ENEMY_INSTANCES,
-    );
-    solidMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    // No shadow-map casting for the horde: the instanced blob-shadow layer
-    // (shadowInstances) already grounds every enemy, and with frustumCulled
-    // off the shadow pass would vertex-process ALL instances every frame.
-    solidMesh.castShadow = false;
-    solidMesh.receiveShadow = false;
-    solidMesh.frustumCulled = false;
-    solidMesh.count = 0; // nothing to draw until the render loop fills it
-    for (let j = 0; j < MAX_ENEMY_INSTANCES; j++) solidMesh.setColorAt(j, _white);
-    scene.add(solidMesh);
-    enemySolidInstances.set(type, solidMesh);
-  }
-
-  if (!enemyGlowInstances.get(type) && geomData.glow) {
-    const glowMesh = new THREE.InstancedMesh(
-      geomData.glow,
-      getEnemyGlowMaterial(),
-      MAX_ENEMY_INSTANCES,
-    );
-    glowMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    glowMesh.frustumCulled = false;
-    glowMesh.count = 0;
-    for (let j = 0; j < MAX_ENEMY_INSTANCES; j++) glowMesh.setColorAt(j, _white);
-    scene.add(glowMesh);
-    enemyGlowInstances.set(type, glowMesh);
-  }
-
-  if (!enemyWireInstances.get(type) && geomData.wire) {
-    const wireMesh = new THREE.InstancedMesh(
-      geomData.wire,
-      getEnemyWireMaterial(type),
-      MAX_ENEMY_INSTANCES,
-    );
-    wireMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    wireMesh.frustumCulled = false;
-    wireMesh.count = 0;
-    for (let j = 0; j < MAX_ENEMY_INSTANCES; j++) wireMesh.setColorAt(j, _white);
-    scene.add(wireMesh);
-    enemyWireInstances.set(type, wireMesh);
-  }
+  return mesh;
 }
 
-/**
- * Pre-create every enemy type's instanced meshes + shadow/aura layers at load
- * so their shaders compile during the loading screen, not mid-run. Called once
- * from main.ts after the level is built; safe to call again (idempotent).
- * The caller should render one frame afterward to force the compile.
- */
+/** Compile batches during loading. A new scene reuses buffers and materials
+ * without allocating another copy of the entire horde. */
 export function prewarmEnemyMeshes(scene: THREE.Scene): void {
-  if (cachedEnemyGeometries.size === 0) pregenerateAllEnemyGeometries();
-  if (!shadowInstances) {
-    const shadowGeo = new THREE.CircleGeometry(0.4, 16);
-    const shadowMat = new THREE.MeshBasicMaterial({
-      color: 0x000000,
-      transparent: true,
-      opacity: 0.4,
-    });
-    shadowInstances = new THREE.InstancedMesh(shadowGeo, shadowMat, MAX_ENEMY_INSTANCES * 4);
-    shadowInstances.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    shadowInstances.frustumCulled = false;
-    shadowInstances.count = 0;
-    scene.add(shadowInstances);
-  }
-  if (!eliteAuraInstances) {
-    const auraGeo = new THREE.RingGeometry(0.42, 0.5, 32);
-    const auraMat = new THREE.MeshBasicMaterial({
+  if (!cachedEnemyGeometries.size) pregenerateAllEnemyGeometries();
+  shadowInstances ??= makeBatch(
+    'horde-shadows',
+    new THREE.CircleGeometry(0.4, 16),
+    new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.4 }),
+    MAX_ENEMY_INSTANCES,
+    false,
+  );
+  eliteAuraInstances ??= makeBatch(
+    'horde-elite-auras',
+    new THREE.RingGeometry(0.42, 0.5, 32),
+    new THREE.MeshBasicMaterial({
       transparent: true,
       opacity: 0.35,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       side: THREE.DoubleSide,
-    });
-    eliteAuraInstances = new THREE.InstancedMesh(auraGeo, auraMat, MAX_ELITE_AURAS);
-    eliteAuraInstances.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    eliteAuraInstances.frustumCulled = false;
-    eliteAuraInstances.count = 0;
-    scene.add(eliteAuraInstances);
+    }),
+    MAX_ELITE_AURAS,
+  );
+  function attach(mesh: THREE.InstancedMesh) {
+    if (mesh.parent === scene) return;
+    mesh.count = 0;
+    scene.add(mesh);
   }
+  attach(shadowInstances);
+  attach(eliteAuraInstances);
   for (const type of Object.values(EnemyType)) {
-    ensureEnemyTypeMeshes(type as EnemyType, scene);
+    let batch = batches.get(type);
+    if (!batch) {
+      const shape = cachedEnemyGeometries.get(type);
+      if (!shape) throw new Error('Missing horde geometry for ' + type);
+      const solid = makeBatch(
+        'horde-' + type,
+        shape.solid,
+        getEnemySolidMaterial(type),
+        MAX_ENEMY_INSTANCES,
+      );
+      const glow =
+        shape.glow &&
+        makeBatch('horde-glow-' + type, shape.glow, getEnemyGlowMaterial(), MAX_ENEMY_INSTANCES);
+      // Both passes always draw the same members in the same order.
+      // Only their per-instance colours differ.
+      if (glow) glow.instanceMatrix = solid.instanceMatrix;
+      batch = { solid, glow, count: 0 };
+      batches.set(type, batch);
+    }
+    attach(batch.solid);
+    if (batch.glow) attach(batch.glow);
   }
 }
 
@@ -192,16 +149,9 @@ const _tempRot = new THREE.Euler();
 const _tempQuat = new THREE.Quaternion();
 const _tempMat = new THREE.Matrix4();
 
-// Every instance colour the horde loop can pick, built once.
-//
-// `Color.setHex()` is not a field assignment — it runs an sRGB→linear
-// conversion, three Math.pow calls, on every call. The loop below set a colour
-// on the solid, wire and glow layer of every enemy every frame, so at ~500
-// alive that was ~4500 pow() per frame for values drawn from a fixed palette of
-// six. Prebuilt Color objects make setColorAt a plain three-float copy.
+// Avoid repeated sRGB conversions inside the per-enemy render pass.
 const _COL_WHITE = new THREE.Color(0xffffff);
 const _COL_FLASH = new THREE.Color(0xff4444);
-const _COL_VAULT = new THREE.Color(0xffcc33);
 const _COL_GLOW = new THREE.Color(0xdddddd);
 const _COL_PHASE_HI = new THREE.Color(0xaa44ff);
 const _COL_PHASE_LO = new THREE.Color(0x6622aa);
@@ -233,6 +183,9 @@ const _FLAT_QUAT = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI 
  */
 export function RenderSystem(dt: number, scene: THREE.Scene) {
   time += dt;
+  const calm = isMotionReduced();
+  const dim = areFlashesReduced();
+  const steady = dim || calm;
 
   // 1. Process individual scene graph transforms (players, boss, non-instanced objects)
   for (const entity of world.with('position', 'transform')) {
@@ -270,80 +223,41 @@ export function RenderSystem(dt: number, scene: THREE.Scene) {
       entity.transform.rotation.y = targetAngle;
     }
 
-    // GENERIC MESH TRAVERSAL HIT FLASH (Only for players & boss; regular enemies use instanceColor)
-    if (entity.hitFlashTimer !== undefined && (!entity.isEnemy || entity.isBoss)) {
-      const container = cache['mesh_container'];
-      if (container) {
-        if (entity.hitFlashTimer > 0) {
-          entity.hitFlashTimer -= dt;
-          container.traverse((child: THREE.Object3D) => {
-            if (child instanceof THREE.Mesh && child.material && !Array.isArray(child.material)) {
-              if (child.userData.originalMaterial === undefined) {
-                child.userData.originalMaterial = child.material;
-              }
-              child.material = hitFlashMaterial;
-            }
-          });
-        } else if (entity.hitFlashTimer !== 0) {
-          container.traverse((child: THREE.Object3D) => {
-            if (child instanceof THREE.Mesh && child.userData.originalMaterial !== undefined) {
-              child.material = child.userData.originalMaterial;
-            }
-          });
-          entity.hitFlashTimer = 0;
-        }
-      }
-    }
-
-    // PLAYER INVULNERABILITY BLINK & UPGRADE GLOW & DEATH
-    if (entity.isPlayer) {
-      const isDead = entity.health && entity.health.current <= 0;
-      const isUpgrading =
-        entity.isUpgrading ||
-        (entity.isLocalPlayer && (uiState.showUpgrade || uiState.gameState === 'PAUSED'));
-      const invulnerable = (entity.invulnTimer ?? 0) > 0 || isUpgrading || isDead;
-
-      let blinkOpacity = 1.0;
-      let glowColor: number | null = null;
-
-      if (isDead) {
-        blinkOpacity = 0.35;
-        glowColor = 0x555555;
-      } else if (isUpgrading) {
-        const pulse = 0.5 + 0.3 * Math.sin(time * 6);
-        blinkOpacity = pulse;
-        glowColor = 0x00e5ff;
-      } else if (invulnerable) {
-        blinkOpacity = Math.sin(time * 30) > 0 ? 0.35 : 0.9;
-      }
-
-      const container = cache['mesh_container'];
-      if (container) {
-        // Skip the full material traversal when nothing changed since last
-        // frame (the common case: alive, visible, no glow) — traversing the
-        // whole player mesh at 60fps is wasted work otherwise.
-        const visualKey = `${glowColor ?? 'none'}:${blinkOpacity.toFixed(3)}`;
-        if (container.userData.lastVisualKey !== visualKey) {
-          container.userData.lastVisualKey = visualKey;
-          container.traverse((child: THREE.Object3D) => {
-            if (child instanceof THREE.Mesh && child.material && !Array.isArray(child.material)) {
-              child.material.transparent = true;
-              // baseOpacity lets themed parts (e.g. GHOST's translucent hull)
-              // keep their look through the blink/glow states
-              child.material.opacity = blinkOpacity * (child.userData.baseOpacity ?? 1);
-
-              if (glowColor !== null) {
-                if (child.userData.originalColor === undefined) {
-                  child.userData.originalColor = child.material.color.getHex();
-                }
-                child.material.color.setHex(glowColor);
-              } else {
-                if (child.userData.originalColor !== undefined) {
-                  child.material.color.setHex(child.userData.originalColor);
-                }
-              }
-            }
-          });
+    // Preserve vertex colours, translucent cages and attack telegraphs on
+    // hit. Replacing every material made a continuously hit boss a solid cube.
+    if (entity.isPlayer || entity.isBoss) {
+      const intensity =
+        Math.max(0, Math.min(1, (entity.hitFlashTimer ?? 0) / 0.1)) * (dim ? 0 : calm ? 0.38 : 1);
+      if (entity.hitFlashTimer) entity.hitFlashTimer = Math.max(0, entity.hitFlashTimer - dt);
+      if (entity.isBoss) {
+        const plate = cache['plateMesh_0']?.material;
+        const core = cache['innerCore']?.material;
+        if (plate instanceof THREE.MeshStandardMaterial)
+          plate.emissive.setRGB(0.56 * intensity, 0.095 * intensity, 0.036 * intensity);
+        if (core instanceof THREE.MeshStandardMaterial)
+          core.emissive.setRGB(1, 0.26 * intensity, 0.08 * intensity);
+      } else {
+        // A fighter's rigid parts share its own material, so no traversal
+        // or string comparison is needed per blink.
+        const paint = cache['shell']?.material;
+        if (paint instanceof THREE.MeshBasicMaterial) {
+          const down = (entity.health?.current ?? 0) <= 0;
+          const guarding =
+            choosing(entity) && (!uiState.isMultiplayer || (entity.menuShield ?? 0) > 0);
+          const invulnerable = (entity.invulnTimer ?? 0) > 0;
+          if (down) {
+            paint.opacity = 0.54;
+            paint.color.setRGB(0.66, 0.73, 0.82);
+          } else if (intensity > 0) {
+            paint.opacity = 1;
+            paint.color.setRGB(1 + intensity * 0.7, 1 - intensity * 0.68, 1 - intensity * 0.66);
+          } else if (guarding) {
+            paint.opacity = 0.76 + (steady ? 0 : 0.16 * Math.sin(time * 6));
+            paint.color.setRGB(0.58, 1.05, 1.2);
+          } else {
+            paint.opacity = invulnerable ? 0.76 + (steady ? 0 : 0.16 * Math.sin(time * 10)) : 1;
+            paint.color.setRGB(1, 1, 1);
+          }
         }
       }
     }
@@ -368,7 +282,7 @@ export function RenderSystem(dt: number, scene: THREE.Scene) {
       }
     }
 
-    // Sub-mesh animations for players and boss (Steam game tier polish)
+    // Rig animation for players and the boss
     if (entity.transform) {
       const container = cache['mesh_container'];
       if (container) {
@@ -385,7 +299,9 @@ export function RenderSystem(dt: number, scene: THREE.Scene) {
           container.userData.deathT = deathT;
 
           // Overload: the whole rig visibly overdrives
-          const ultActive = !!(entity.isLocalPlayer && uiState.overloadActive) && !isDead;
+          const ultActive =
+            (entity.isLocalPlayer ? uiState.overloadActive : (entity.ultimateTime ?? 0) > 0) &&
+            !isDead;
           if (ultActive) gyroSpeed *= 2.6;
           gyroSpeed *= 1 - deathT;
 
@@ -426,7 +342,7 @@ export function RenderSystem(dt: number, scene: THREE.Scene) {
               : 0;
 
           // Compose container-level body language
-          container.scale.setScalar(1 + flinch * 0.14 + lvlPulse * 0.07);
+          container.scale.setScalar(1.22 * (1 + flinch * 0.14 + lvlPulse * 0.07));
           container.rotation.x = -0.22 * recoilK;
           container.rotation.z = roll + deathT * 0.55;
           container.position.z = -0.05 * recoilK;
@@ -472,7 +388,7 @@ export function RenderSystem(dt: number, scene: THREE.Scene) {
             const rightInner = cache['rightFireInner'];
             const rightOuter = cache['rightFireOuter'];
 
-            const flicker = 0.85 + Math.sin(time * 25.0) * 0.15;
+            const flicker = steady ? 0.85 : 0.85 + Math.sin(time * 25.0) * 0.15;
             const speedScale = 1.0 + Math.min(speed * 0.15, 0.5);
             // Theme personality × overload flare × death fade
             const flameMult = themeFlame * (ultActive ? 1.5 : 1.0) * (1 - deathT);
@@ -572,63 +488,23 @@ export function RenderSystem(dt: number, scene: THREE.Scene) {
     }
   }
 
-  // Scene change check: clear cached InstancedMeshes if scene changes
-  if (shadowInstances && shadowInstances.parent !== scene) {
-    enemySolidInstances.clear();
-    enemyGlowInstances.clear();
-    enemyWireInstances.clear();
-    shadowInstances = null;
-    eliteAuraInstances = null;
-  }
-
-  // 2. Render all regular enemies using InstancedMesh (bypasses scene graph).
-  // Wrapped so a horde-render throw can't skip CameraSystem + the actual draw
-  // (both run after RenderSystem) and freeze the whole frame on the last image.
+  // Isolate the horde pass so camera and UI updates still run if it fails.
   try {
-    const counts = new Map<string, number>();
-    for (const type of Object.values(EnemyType)) {
-      counts.set(type, 0);
-    }
+    if (shadowInstances?.parent !== scene || eliteAuraInstances?.parent !== scene)
+      prewarmEnemyMeshes(scene);
+    for (const batch of batches.values()) batch.count = 0;
     let shadowCount = 0;
-
-    // Initialize shadow instances if needed
-    if (!shadowInstances) {
-      const shadowGeo = new THREE.CircleGeometry(0.4, 16);
-      const shadowMat = new THREE.MeshBasicMaterial({
-        color: 0x000000,
-        transparent: true,
-        opacity: 0.4,
-      });
-      shadowInstances = new THREE.InstancedMesh(shadowGeo, shadowMat, MAX_ENEMY_INSTANCES * 4);
-      shadowInstances.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-      shadowInstances.frustumCulled = false; // Disable frustum culling to prevent culling outside the origin
-      scene.add(shadowInstances);
-    }
-
-    if (!eliteAuraInstances) {
-      const auraGeo = new THREE.RingGeometry(0.42, 0.5, 32);
-      const auraMat = new THREE.MeshBasicMaterial({
-        transparent: true,
-        opacity: 0.35,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      });
-      eliteAuraInstances = new THREE.InstancedMesh(auraGeo, auraMat, MAX_ELITE_AURAS);
-      eliteAuraInstances.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-      eliteAuraInstances.frustumCulled = false;
-      scene.add(eliteAuraInstances);
-    }
     let auraCount = 0;
 
     // Materialize the horde once (culling off-screen enemies in normal mode,
     // bypassed when ?max is active for stress-testing).
     const localPlayer = world.with('isLocalPlayer', 'position').first;
     const camPos = localPlayer?.position;
-    const isMaxMode = !!(window as any).__MAX_MODE;
+    const isMaxMode = MAX_MODE;
     const RENDER_DIST_SQ = isMaxMode ? Infinity : 80 * 80;
 
     _renderEnemies.length = 0;
+    let vault: Entity | undefined;
     for (const e of world.with('isEnemy', 'position')) {
       if (e.isBoss) continue;
       if (camPos && !isMaxMode) {
@@ -636,44 +512,47 @@ export function RenderSystem(dt: number, scene: THREE.Scene) {
         const dz = e.position.z - camPos.z;
         if (dx * dx + dz * dz > RENDER_DIST_SQ) continue;
       }
+      if (e.isVault) {
+        vault = e;
+        if (e.hitFlashTimer) e.hitFlashTimer = Math.max(0, e.hitFlashTimer - dt);
+        continue;
+      }
+      if (e.winding && e.abilityKind === 'ranged') markFireLanes(e);
       _renderEnemies.push(e);
     }
+    renderVault(scene, vault);
+    publishFireLanes(scene);
     const hordeCount = _renderEnemies.length;
 
-    // Dynamic detail scaling: wire overlay and blob shadows drop at high counts
-    // to save GPU time, but ?max mode keeps everything on for stress-testing.
-    const drawWire = isMaxMode || hordeCount <= WIRE_DETAIL_MAX;
     const drawShadows = isMaxMode || hordeCount <= SHADOW_DETAIL_MAX;
 
     for (const entity of _renderEnemies) {
       const type = entity.enemyType as EnemyType;
-      const count = counts.get(type) ?? 0;
+      const batch = batches.get(type);
+      if (!batch || batch.count >= MAX_ENEMY_INSTANCES) continue;
+      const { solid: solidMesh, glow: glowMesh, count } = batch;
+      batch.count++;
 
-      if (count < MAX_ENEMY_INSTANCES) {
-        ensureEnemyTypeMeshes(type, scene);
-        const solidMesh = enemySolidInstances.get(type);
-        const glowMesh = enemyGlowInstances.get(type);
-        const wireMesh = drawWire ? enemyWireInstances.get(type) : undefined;
+      // Tick the hit flash here — instanced enemies have no scene-graph
+      // traversal to do it, so without this they flash red forever.
+      if (entity.hitFlashTimer !== undefined && entity.hitFlashTimer > 0) {
+        entity.hitFlashTimer -= dt;
+      }
 
-        // Tick the hit flash here — instanced enemies have no scene-graph
-        // traversal to do it, so without this they flash red forever.
-        if (entity.hitFlashTimer !== undefined && entity.hitFlashTimer > 0) {
-          entity.hitFlashTimer -= dt;
-        }
+      const size = entity.size ?? 1.0;
+      // Golden-angle phase per entity breaks the hover lockstep that made the
+      // whole horde bob as one rigid mass
+      const phase = (entity.id ?? 0) * 2.399963;
+      _tempPos.copy(entity.position);
 
-        const size = entity.size ?? 1.0;
-        // Golden-angle phase per entity breaks the hover lockstep that made the
-        // whole horde bob as one rigid mass
-        const phase = (entity.id ?? 0) * 2.399963;
-        _tempPos.copy(entity.position);
+      let scaleMult = 1.0;
+      let rotX = 0;
+      let rotZ = 0;
+      let yawExtra = 0;
+      let hoverY = calm ? 0 : Math.sin(time * 3 + phase) * 0.05;
 
-        let scaleMult = 1.0;
-        let rotX = 0;
-        let rotZ = 0;
-        let yawExtra = 0;
-        let hoverY = Math.sin(time * 3 + phase) * 0.05;
-
-        // Per-type motion signature
+      // Keep action cues independent of the optional idle animation.
+      if (!calm)
         switch (type) {
           case EnemyType.GLITCH: {
             // Corrupted data: twitchy micro-jitter with rotation snaps
@@ -716,7 +595,8 @@ export function RenderSystem(dt: number, scene: THREE.Scene) {
           case EnemyType.OVERSEER:
             // Menacing slow breathing and drift rotation
             scaleMult = 1 + 0.05 * Math.sin(time * 1.4 + phase);
-            yawExtra = time * 0.25;
+            // The eight rim plates point along the attack while locked.
+            yawExtra = entity.winding ? 0 : 0.14 * Math.sin(time * 2);
             break;
           case EnemyType.SPITTER: {
             hoverY = Math.sin(time * 5 + phase) * 0.06;
@@ -746,90 +626,73 @@ export function RenderSystem(dt: number, scene: THREE.Scene) {
           }
         }
 
-        if (entity.abilityKind === 'ranged' && entity.telegraph && entity.telegraph > 0) {
-          scaleMult *= 1 + Math.min(0.2, entity.telegraph * 0.4);
-        }
-
-        // Spawn-in pop: ease-out-back from 0 over 0.35s (stamped in spawnEnemy)
-        if (entity.spawnAnimTimer !== undefined && entity.spawnAnimTimer > 0) {
-          entity.spawnAnimTimer -= dt;
-          const p = 1 - Math.max(0, entity.spawnAnimTimer) / 0.35;
-          const q = p - 1;
-          scaleMult *= 1 + 2.7 * q * q * q + 1.7 * q * q;
-        }
-
-        // Hit reaction: brief scale punch alongside the red instance-color flash
-        if (entity.hitFlashTimer && entity.hitFlashTimer > 0) {
-          scaleMult *= 1 + 0.12 * Math.min(1, entity.hitFlashTimer / 0.15);
-        }
-
-        _tempPos.y = size * 0.35 + hoverY;
-        _tempScale.setScalar(size * scaleMult);
-
-        // Most of the horde only ever yaws — the per-type signatures above
-        // leave rotX/rotZ at zero for every type except FIREWALL, ENFORCER,
-        // WARDEN, HYDRA, SPITTER and STALKER. A Y-only quaternion is two trig
-        // calls; routing it through Euler→quaternion costs six. Same result,
-        // taken on the common path.
-        if (rotX === 0 && rotZ === 0) {
-          const half = ((entity.rotationY ?? 0) + yawExtra) * 0.5;
-          _tempQuat.set(0, Math.sin(half), 0, Math.cos(half));
-        } else {
-          _tempRot.set(rotX, (entity.rotationY ?? 0) + yawExtra, rotZ);
-          _tempQuat.setFromEuler(_tempRot);
-        }
-        _tempMat.compose(_tempPos, _tempQuat, _tempScale);
-
-        const flashing = !!entity.hitFlashTimer && entity.hitFlashTimer > 0;
-
-        // Set matrices and flash colors
-        if (solidMesh) {
-          solidMesh.setMatrixAt(count, _tempMat);
-          solidMesh.setColorAt(
-            count,
-            flashing ? _COL_FLASH : entity.isVault ? _COL_VAULT : _COL_WHITE,
-          );
-        }
-
-        if (wireMesh) {
-          wireMesh.setMatrixAt(count, _tempMat);
-          wireMesh.setColorAt(count, flashing ? _COL_FLASH : _COL_WHITE);
-        }
-
-        if (glowMesh) {
-          glowMesh.setMatrixAt(count, _tempMat);
-          let glowColor: THREE.Color;
-          if (flashing) {
-            glowColor = _COL_WHITE;
-          } else if (entity.phased) {
-            glowColor = Math.sin(time * 25) > 0 ? _COL_PHASE_HI : _COL_PHASE_LO;
-          } else if (entity.dashState === 'windup') {
-            glowColor = _COL_WINDUP;
-          } else if (entity.abilityKind === 'ranged' && entity.telegraph && entity.telegraph > 0) {
-            glowColor = _COL_TELEGRAPH;
-          } else {
-            glowColor = _COL_GLOW;
-          }
-          glowMesh.setColorAt(count, glowColor);
-        }
-
-        // Elite/miniboss ground aura: flat pulsing ring at the enemy's feet
-        const auraColor = entity.isVault ? 0xffcc33 : ELITE_AURA_COLORS[type];
-        if (auraColor !== undefined && eliteAuraInstances && auraCount < MAX_ELITE_AURAS) {
-          _tempPos.set(entity.position.x, 0.05, entity.position.z);
-          const auraScale = size * (0.62 + 0.05 * Math.sin(time * 2.2 + phase));
-          _tempScale.setScalar(auraScale);
-          _tempMat.compose(_tempPos, _FLAT_QUAT, _tempScale);
-          eliteAuraInstances.setMatrixAt(auraCount, _tempMat);
-          eliteAuraInstances.setColorAt(auraCount, auraColorFor(auraColor));
-          auraCount++;
-        }
-
-        counts.set(type, count + 1);
+      if (entity.abilityKind === 'ranged' && entity.telegraph && entity.telegraph > 0) {
+        scaleMult *= 1 + Math.min(0.2, entity.telegraph * 0.4);
       }
 
-      if (drawShadows && shadowInstances && shadowCount < MAX_ENEMY_INSTANCES * 4) {
-        const size = entity.size ?? 1.0;
+      // Spawn-in pop: ease-out-back from 0 over 0.35s (stamped in spawnEnemy)
+      if (entity.spawnAnimTimer !== undefined && entity.spawnAnimTimer > 0) {
+        entity.spawnAnimTimer -= dt;
+        const p = 1 - Math.max(0, entity.spawnAnimTimer) / 0.35;
+        const q = p - 1;
+        scaleMult *= 1 + 2.7 * q * q * q + 1.7 * q * q;
+      }
+
+      // Hit reaction: brief scale punch alongside the red instance-color flash
+      if (!steady && entity.hitFlashTimer && entity.hitFlashTimer > 0) {
+        scaleMult *= 1 + 0.12 * Math.min(1, entity.hitFlashTimer / 0.15);
+      }
+
+      _tempPos.y = size * 0.35 + hoverY;
+      _tempScale.setScalar(size * scaleMult);
+
+      // Most of the horde only ever yaws — the per-type signatures above
+      // leave rotX/rotZ at zero for every type except FIREWALL, ENFORCER,
+      // WARDEN, HYDRA, SPITTER and STALKER. A Y-only quaternion is two trig
+      // calls; routing it through Euler→quaternion costs six. Same result,
+      // taken on the common path.
+      if (rotX === 0 && rotZ === 0) {
+        const half = ((entity.rotationY ?? 0) + yawExtra) * 0.5;
+        _tempQuat.set(0, Math.sin(half), 0, Math.cos(half));
+      } else {
+        _tempRot.set(rotX, (entity.rotationY ?? 0) + yawExtra, rotZ);
+        _tempQuat.setFromEuler(_tempRot);
+      }
+      _tempMat.compose(_tempPos, _tempQuat, _tempScale);
+
+      const flashing = !dim && !!entity.hitFlashTimer && entity.hitFlashTimer > 0;
+
+      solidMesh.setMatrixAt(count, _tempMat);
+      solidMesh.setColorAt(count, flashing ? _COL_FLASH : _COL_WHITE);
+      if (glowMesh) {
+        let glowColor: THREE.Color;
+        if (flashing) {
+          glowColor = _COL_WHITE;
+        } else if (entity.phased) {
+          glowColor = steady || Math.sin(time * 25) > 0 ? _COL_PHASE_HI : _COL_PHASE_LO;
+        } else if (entity.dashState === 'windup') {
+          glowColor = _COL_WINDUP;
+        } else if (entity.abilityKind === 'ranged' && entity.telegraph && entity.telegraph > 0) {
+          glowColor = _COL_TELEGRAPH;
+        } else {
+          glowColor = _COL_GLOW;
+        }
+        glowMesh.setColorAt(count, glowColor);
+      }
+
+      // Elite/miniboss ground aura: flat pulsing ring at the enemy's feet
+      const auraColor = ELITE_AURA_COLORS[type];
+      if (auraColor !== undefined && eliteAuraInstances && auraCount < MAX_ELITE_AURAS) {
+        _tempPos.set(entity.position.x, 0.05, entity.position.z);
+        const auraScale = size * (calm ? 0.62 : 0.62 + 0.05 * Math.sin(time * 2.2 + phase));
+        _tempScale.setScalar(auraScale);
+        _tempMat.compose(_tempPos, _FLAT_QUAT, _tempScale);
+        eliteAuraInstances.setMatrixAt(auraCount, _tempMat);
+        eliteAuraInstances.setColorAt(auraCount, auraColorFor(auraColor));
+        auraCount++;
+      }
+
+      if (drawShadows && shadowInstances && shadowCount < MAX_ENEMY_INSTANCES) {
         _tempPos.copy(entity.position);
         _tempPos.y = 0.02;
 
@@ -841,57 +704,15 @@ export function RenderSystem(dt: number, scene: THREE.Scene) {
       }
     }
 
-    // 3. Mark instanced buffers for GPU update
-    for (const type of Object.values(EnemyType)) {
-      const count = counts.get(type) ?? 0;
-
-      const solidMesh = enemySolidInstances.get(type);
-      if (solidMesh) {
-        solidMesh.count = count;
-        solidMesh.instanceMatrix.needsUpdate = true;
-        if (solidMesh.instanceColor) {
-          solidMesh.instanceColor.needsUpdate = true;
-        }
-        solidMesh.visible = count > 0;
-      }
-
-      const wireMesh = enemyWireInstances.get(type);
-      if (wireMesh) {
-        wireMesh.count = drawWire ? count : 0;
-        wireMesh.instanceMatrix.needsUpdate = drawWire;
-        if (wireMesh.instanceColor) {
-          wireMesh.instanceColor.needsUpdate = drawWire;
-        }
-        wireMesh.visible = drawWire && count > 0;
-      }
-
-      const glowMesh = enemyGlowInstances.get(type);
-      if (glowMesh) {
-        glowMesh.count = count;
-        glowMesh.instanceMatrix.needsUpdate = true;
-        if (glowMesh.instanceColor) {
-          glowMesh.instanceColor.needsUpdate = true;
-        }
-        glowMesh.visible = count > 0;
-      }
+    for (const { solid, glow, count } of batches.values()) {
+      publishInstances(solid, count);
+      if (glow) publishInstances(glow, count);
     }
-
-    if (eliteAuraInstances) {
-      eliteAuraInstances.count = auraCount;
-      eliteAuraInstances.instanceMatrix.needsUpdate = true;
-      if (eliteAuraInstances.instanceColor) {
-        eliteAuraInstances.instanceColor.needsUpdate = true;
-      }
-      eliteAuraInstances.visible = auraCount > 0;
-    }
-
-    if (shadowInstances) {
-      shadowInstances.count = shadowCount;
-      shadowInstances.instanceMatrix.needsUpdate = drawShadows && shadowCount > 0;
-      shadowInstances.visible = drawShadows && shadowCount > 0;
-    }
+    if (eliteAuraInstances) publishInstances(eliteAuraInstances, auraCount);
+    if (shadowInstances) publishInstances(shadowInstances, shadowCount);
     _dbgErr = '';
   } catch (e) {
+    if (!_dbgErr) console.error('Horde render failed', e);
     _dbgErr = String((e as Error)?.stack || e).slice(0, 320);
   }
 

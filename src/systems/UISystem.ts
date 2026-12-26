@@ -1,12 +1,16 @@
+import { runScore } from '../../shared/scoring.js';
+import { getEffectiveCooldown } from '../core/PlayerStats';
+import { xpToAdvance } from '../core/XPManager';
 import { world } from '../core/world';
 import { uiState } from '../core/UIState.svelte.ts';
 import { getGameTime } from './ChestSystem';
-import { tickCombo } from './CollisionSystem';
+import { showCombo } from './combo';
 import { isGamePaused as _isPauseGlobal } from './UpgradeSystem';
 import { isGameOver as _isGameOverGlobal } from './GameManager';
 
 // Change-detection signatures so the HUD $state arrays are only replaced
 // when a weapon/passive is actually gained or leveled
+const readinessByWeapon = new Map<string, number>();
 let _lastWeaponSig = '';
 let _lastPassiveSig = '';
 let _lastExploitSig = '';
@@ -18,7 +22,7 @@ let _lastExploitSig = '';
 export function UISystem() {
   // 1. Find Player Data
   const player = world.with(
-    'isPlayer',
+    'isLocalPlayer',
     'health',
     'xp',
     'xpMax',
@@ -43,12 +47,10 @@ export function UISystem() {
 
   // (Soundtrack intensity + cue selection now live in MusicDirector.)
 
-  // Expire the kill-combo chain when the window lapses.
-  tickCombo();
+  if (player) showCombo(player);
 
   // Safety Check for player
   if (!player || !player.health) {
-    if (typeof console !== 'undefined') console.log('[UISystemDBG] no player');
     return;
   }
 
@@ -56,9 +58,9 @@ export function UISystem() {
   uiState.health.current = player.health.current;
   uiState.health.max = player.health.max;
   uiState.xp = player.xp || 0;
-  uiState.xpMax = player.xpMax || 100;
+  uiState.xpMax = player.xpMax || xpToAdvance(player.level ?? 1);
   uiState.level = player.level || 1;
-  uiState.score = player.score || 0;
+  player.score = uiState.score = runScore(uiState.gameTime, uiState.kills, uiState.isVictory);
 
   // 4. Update Inventory
   // Only reassign the $state arrays when the contents actually changed —
@@ -94,16 +96,16 @@ export function UISystem() {
   if (uiState.weaponReadiness.length !== weaponSlots.length) {
     uiState.weaponReadiness = new Array(weaponSlots.length).fill(1);
   }
+  readinessByWeapon.clear();
+  const cooldownScale = player.stats ? getEffectiveCooldown(player.stats) : 1;
+  for (const entity of world.with('isWeapon', 'ownerId', 'weapon')) {
+    if (entity.ownerId !== player.id || !entity.weaponId || !entity.weapon) continue;
+    const { cooldownTimer, fireRate } = entity.weapon;
+    const period = Math.max(0.018, fireRate * cooldownScale);
+    readinessByWeapon.set(entity.weaponId, 1 - Math.min(Math.max(cooldownTimer / period, 0), 1));
+  }
   for (let i = 0; i < weaponSlots.length; i++) {
-    const slot = weaponSlots[i];
-    let readiness = 1; // entity not found (e.g., starter weapon without weaponId): show ready
-    for (const entity of world.with('isWeapon', 'ownerId', 'weapon')) {
-      if (entity.ownerId === player.id && entity.weaponId === slot.weaponId && entity.weapon) {
-        const { cooldownTimer, fireRate } = entity.weapon;
-        readiness = fireRate <= 0 ? 1 : 1 - Math.min(Math.max(cooldownTimer / fireRate, 0), 1);
-        break;
-      }
-    }
+    const readiness = readinessByWeapon.get(weaponSlots[i].weaponId) ?? 1;
     if (Math.abs(uiState.weaponReadiness[i] - readiness) > 0.01) {
       uiState.weaponReadiness[i] = readiness;
     }

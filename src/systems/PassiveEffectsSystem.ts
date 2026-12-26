@@ -23,7 +23,7 @@ export function PassiveEffectsSystem(dt: number) {
   for (const player of world.with('isPlayer', 'health', 'stats')) {
     const health = player.health;
     const stats = player.stats;
-    if (!health || !stats) continue;
+    if (player.away || !health || !stats) continue;
 
     // Ghosts don't regenerate — they need a teammate revive
     if (health.current <= 0) continue;

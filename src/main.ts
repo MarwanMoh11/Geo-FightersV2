@@ -1,8 +1,17 @@
-import './style.css';
+import { installSoloRecovery, tickSoloSave } from './core/soloRun';
+import { renderProjectiles } from './core/projectileVisuals';
+import { renderFields } from './systems/fieldArt';
+import { ARENAS, getCurrentLevel, setCurrentLevel } from './core/LevelData';
+import { isArenaUnlocked } from './core/ProgressManager';
+import { bootProgress, renderingSuspended } from './core/startup';
 import * as THREE from 'three';
 import { initRenderer } from './core/renderer';
+import { NetworkCadence } from './core/net/cadence';
 import {
   setNetworkScene,
+  enterPartyFromUrl,
+  waitingForProtocols,
+  netDebug,
   sendClientUpdate,
   sendHostUpdate,
   NetSmoothingSystem,
@@ -12,13 +21,22 @@ import {
 import {
   spawnPlayer,
   spawnEnemy,
-  EnemyType,
   initializePlayerForRun,
   applyCharacterModel,
 } from './core/factories';
-import { getCtx, startMusic, muteForBackground, unmuteFromBackground } from './core/audio';
+import { EnemyType } from './core/enemyTypes';
+import {
+  getCtx,
+  resumeAudioContext,
+  startMusic,
+  muteForBackground,
+  unmuteFromBackground,
+} from './core/audio';
+import { prepareCombatFrame } from './systems/CombatPlayers';
+import { refreshPartyDifficulty } from './core/difficulty';
 import { isPlaying, onStateChange, setGameState } from './core/GameState';
-import { uiState } from './core/UIState.svelte.ts';
+import { uiState, showToast } from './core/UIState.svelte.ts';
+import { readLocal, storageAvailable } from './core/storage';
 import { DEBUG, TEST_MODE, dlog } from './core/debug';
 import { initPWA } from './core/pwa';
 import { getFpsLimit } from './core/SettingsManager';
@@ -32,7 +50,8 @@ import { updateDynamicResolution } from './core/quality';
 if (!isPortalEmbed()) initPWA();
 
 // Systems
-import { InputSystem } from './systems/InputSystem';
+import { GamepadSystem, initGamepad } from './systems/GamepadSystem';
+import { InputSystem, controlsEnabled } from './systems/InputSystem';
 import { PlayerControlSystem } from './systems/PlayerControlSystem';
 import { PhysicsSystem } from './systems/PhysicsSystem';
 import { RenderSystem, prewarmEnemyMeshes } from './systems/RenderSystem';
@@ -46,9 +65,9 @@ import { TimelineSpawnerSystem } from './systems/TimelineSpawner';
 import { ParticleSystem } from './systems/ParticleSystem';
 import { CameraSystem } from './systems/CameraSystem';
 import { LootSystem, LootRenderSystem } from './systems/LootSystem';
-import { ChestSystem } from './systems/ChestSystem';
+import { ChestSystem, flushChest } from './systems/ChestSystem';
 import { UISystem } from './systems/UISystem';
-import { isGamePaused } from './systems/UpgradeSystem';
+import { isGamePaused, flushDeferredLevelUps } from './systems/UpgradeSystem';
 import { isGameOver, SoloDeathWatchdog } from './systems/GameManager';
 import { FinaleBossSystem } from './systems/FinaleBoss';
 import { PassiveEffectsSystem } from './systems/PassiveEffectsSystem';
@@ -58,22 +77,19 @@ import { AnomalySystem } from './systems/AnomalySystem';
 import { updateFPS } from './systems/MainMenuSystem';
 import { MusicDirector } from './systems/MusicDirector';
 import { initLevel, updateGateFx } from './systems/LevelSystem';
-// MinimapSystem + WayfindingSystem retired with THE PIT: the whole 140-unit
-// arena is on/near screen, so a radar and off-screen arrows were clutter.
-// Both modules stay in the repo for future large stages.
+import { WayfindingSystem } from './systems/WayfindingSystem';
 import { DebugSystem } from './systems/DebugSystem';
 import { benchmark } from './core/Benchmark';
-import { initParticleComputeSystem, ParticleComputeSystem } from './systems/ParticleComputeSystem';
-import { initEnemyComputeSystem, EnemyComputeSystem } from './systems/EnemyComputeSystem';
 import { initDamageNumbers, DamageNumberSystem } from './systems/DamageNumberSystem';
 import { CoopSystem } from './systems/CoopSystem';
 import { ShrineSystem } from './systems/ShrineSystem';
 import { DestructibleSystem } from './systems/DestructibleSystem';
 import { PickupSystem } from './systems/PickupSystem';
+import { UplinkSystem } from './systems/UplinkSystem';
 import { MapEventSystem } from './systems/MapEventSystem';
 import { BreachSystem } from './systems/BreachSystem';
 import { BreachDiveSystem } from './systems/BreachDiveSystem';
-import { ClientCombatFxSystem } from './systems/ClientCombatFxSystem';
+import { renderCombatEffects } from './systems/combatEffects';
 
 // --- GAME-LOOP ERROR RESILIENCE ---
 // The rAF loop reschedules itself at the top of animate(), so a thrown error
@@ -95,55 +111,39 @@ function logLoopError(e: unknown): void {
   }
 }
 
-// --- AUDIO UNLOCK & MUSIC START ---
-const unlockAudio = () => {
-  const ctx = getCtx();
-  if (ctx && ctx.state === 'suspended') {
-    ctx.resume().then(() => {
-      startMusic();
+// Resume in the gesture itself, including the first keyboard interaction.
+// Retain the listeners for browsers interrupted by backgrounding or calls.
+let audioReady = false;
+let audioWarning = false;
+function unlockAudio() {
+  const context = getCtx(true);
+  if (!context) {
+    if (!audioWarning) showToast('Sound unavailable. Check browser audio permissions.');
+    audioWarning = true;
+    return;
+  }
+  if (context.state !== 'running') {
+    void resumeAudioContext().then(() => {
+      if (context.state === 'running') audioWarning = false;
+      else if (!document.hidden && !audioWarning) {
+        showToast('Sound paused. Tap or press a key to retry.');
+        audioWarning = true;
+      }
     });
-  } else {
+  }
+  if (!audioReady) {
+    audioReady = true;
     startMusic();
   }
-};
-
-// Listen for first interaction
-document.body.addEventListener('click', unlockAudio, { once: true });
-document.body.addEventListener('touchstart', unlockAudio, { once: true });
-
-// --- LOADING SCREEN MANAGEMENT ---
-const loadingScreen = document.getElementById('loading-screen');
-const loadingBar = document.getElementById('loading-bar-fill');
-const loadingText = document.getElementById('loading-text');
-
-import { preloadTextures } from './core/assets';
-
-function updateLoadingProgress(loaded: number, total: number) {
-  const percent = (loaded / total) * 100;
-  if (loadingBar) loadingBar.style.width = `${percent}%`;
-  if (loadingText) loadingText.textContent = `LOADING ASSETS ${loaded}/${total}`;
+}
+for (const type of ['pointerdown', 'keydown', 'touchend', 'click']) {
+  document.addEventListener(type, unlockAudio, { capture: true, passive: true });
 }
 
-function hideLoadingScreen() {
-  if (loadingScreen) {
-    loadingScreen.classList.add('hidden');
-    // Remove from DOM after fade out
-    setTimeout(() => {
-      loadingScreen.remove();
-    }, 500);
-  }
-}
-
-// --- PRELOAD ALL ASSETS THEN START GAME ---
-preloadTextures(updateLoadingProgress).then(async () => {
-  if (loadingText) loadingText.textContent = 'INITIALIZING RENDERER';
-
-  // Start the physics download IMMEDIATELY, before awaiting anything else.
-  // rapier is by far the largest chunk in the build (~2 MB raw, ~750 kB gz)
-  // and nothing between here and the menu needs it, so there is no reason for
-  // it to be serial with renderer init — this overlaps the two.
-  const rapierModule = import('./core/RapierWorld');
-
+export async function startGame() {
+  bootProgress('Preparing graphics', 55);
+  if (readLocal('geo_arena') === 'data_core' && isArenaUnlocked('data_core'))
+    uiState.arenaId = 'data_core';
   const { scene, camera, renderer, renderFrame } = await initRenderer();
   setNetworkScene(scene);
 
@@ -158,130 +158,49 @@ preloadTextures(updateLoadingProgress).then(async () => {
     // Swap the local player's model live (character rig inspection)
     (window as unknown as { applyCharacterModel: typeof applyCharacterModel }).applyCharacterModel =
       applyCharacterModel;
-    // Balance harness: scripted bot + metrics sampler (window.__balance)
-    import('./core/BalanceHarness').then((m) => m.initBalanceHarness());
-    // Co-op harness hook (window.__coop): exposes the SAME module instances the
-    // game loop calls into. A test that imports these by their own path gets a
-    // SECOND copy — with its own socket and its own module state — which then
-    // reports zero traffic while the real one sits idle. Always drive co-op
-    // tests through this object, never through a fresh import().
-    Promise.all([
-      import('./core/network'),
-      import('./systems/BreachSystem'),
-      import('./systems/AnomalySystem'),
-      import('./systems/PickupSystem'),
-    ]).then(([net, breach, anomaly, pickup]) => {
-      (window as unknown as { __coop: object }).__coop = { net, breach, anomaly, pickup };
-    });
-    // Jump straight into a breach dive: __dive('relay', 1). Reaching one
-    // normally costs a full run plus a won mini-game, which makes the dive
-    // effectively untestable in a headless browser.
-    import('./systems/BreachDiveSystem').then((m) => {
-      (window as unknown as { __dive: (k?: string, s?: number) => void }).__dive = (
-        kind = 'relay',
-        security = 1,
-      ) =>
-        m.enterDive(
-          {
-            id: 'debug-node',
-            kind,
-            name: 'DEBUG NODE',
-            icon: '⚡',
-            color: 0x36e6ff,
-            x: 0,
-            z: 0,
-            signY: 4,
-            doorX: 0,
-            doorZ: 0,
-            dirX: 0,
-            dirZ: 1,
-            doorH: 3,
-            cooldown: 0,
-            doorMat: null,
-            ringMat: null,
-            sign: null,
-            opened: false,
-          } as unknown as Parameters<typeof m.enterDive>[0],
-          false,
-          security,
-          scene,
-        );
-    });
-  }
-
-  // Renderer backend indicator (debug builds only)
-  if (DEBUG) {
-    const backendDebug = document.createElement('div');
-    backendDebug.style.cssText =
-      'position:fixed;bottom:10px;left:10px;color:#00ff00;background:rgba(0,0,0,0.5);' +
-      'padding:5px 10px;font-family:monospace;z-index:9999;pointer-events:none';
-    const backend = (renderer as { backend?: { isWebGPUBackend?: boolean } }).backend ?? {};
-    backendDebug.textContent = `Renderer: ${backend.isWebGPUBackend ? 'WebGPU' : 'WebGL2'}`;
-    document.body.appendChild(backendDebug);
+    const { initQa } = await import('./core/qa');
+    initQa();
   }
 
   onStateChange((newState, oldState) => {
     if (newState === 'PLAYING' && oldState === 'MENU') {
-      initializePlayerForRun(scene);
-
-      // First solo run ever: show the one-time how-to-play overlay. Skipped in
-      // co-op (teammates are mid-run) and after the player has seen it once.
-      if (!uiState.isMultiplayer && localStorage.getItem('geo_onboarded') !== '1') {
-        uiState.showOnboarding = true;
+      const arena = ARENAS[uiState.isDailyRun ? 'pit' : uiState.arenaId];
+      if (getCurrentLevel() !== arena) {
+        setCurrentLevel(arena);
+        initLevel(scene);
       }
+      // Decide before rolling protocols so the first solo draft can include
+      // a forgiving choice. Daily runs still apply their seeded protocol.
+      uiState.showOnboarding = !uiState.isMultiplayer && readLocal('geo_onboarded') !== '1';
+      initializePlayerForRun(scene);
     }
   });
 
-  // --- MENU FIRST, ENGINE SECOND ---
-  // Everything below this point (physics, level colliders, compute systems,
-  // shader prewarm) is needed to START A RUN, not to show a menu — and the
-  // menu is plain Svelte that touches neither the scene nor the ECS world.
-  // Holding it behind ~750 kB gz of physics wasm put the single biggest chunk
-  // in the build on the critical path to first interaction. On ad portals that
-  // is the metric that decides whether a player ever arrives: time-to-menu
-  // drives bounce, and bounce drives everything downstream of it.
-  //
-  // So the menu paints now and the engine finishes behind it. `engineReady`
-  // gates the Play button so a fast tap cannot start a run into a world with
-  // no colliders — LevelSystem and factories both no-op their physics calls
-  // when Rapier is absent, which would silently produce walkable walls rather
-  // than an error.
+  installSoloRecovery(scene);
+  bootProgress('Opening hangar', 75);
   const { mount } = await import('svelte');
   const App = (await import('./ui/App.svelte')).default;
   mount(App, { target: document.getElementById('app')! });
+  initGamepad();
 
-  hideLoadingScreen();
-  portalLoadingFinished();
-
-  // --- RAPIER PHYSICS INITIALIZATION ---
-  const { initRapier } = await rapierModule;
-  await initRapier();
-  // ------------------------------------
-
-  // --- LEVEL SETUP ---
-  initLevel(scene); // Spawn ground, obstacles, neon lighting + physics colliders
-
-  // --- COMPUTE SYSTEMS SETUP (WebGPU) ---
-  initParticleComputeSystem();
-  initEnemyComputeSystem();
-
-  // --- INITIAL SETUP ---
+  document.getElementById('loading-screen')?.remove();
+  if (!storageAvailable())
+    showToast('Storage is unavailable. Progress will last for this tab only.');
+  bootProgress('Building arena', 90);
+  // Let the menu paint while the arena compiles. Play stays disabled until
+  // both the level and fighter are available.
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  initLevel(scene);
   spawnPlayer(scene);
   initDamageNumbers();
 
-  // Pre-warm every enemy type's instanced meshes + shaders now, then render one
-  // frame so WebGL compiles their (heavy) programs while the loading screen is
-  // still up. Without this, each new enemy type's first appearance mid-run
-  // (first FIREWALL at 3:00, elites on schedule) compiled its shader on the
-  // spot — a brief but jarring hitch. See prewarmEnemyMeshes().
   prewarmEnemyMeshes(scene);
   renderFrame();
-
-  // Physics, colliders and shaders are all in place — release the Play button.
   uiState.engineReady = true;
-
+  portalLoadingFinished();
+  enterPartyFromUrl();
   startGameLoop(scene, camera, renderer, renderFrame);
-});
+}
 
 // --- GAME LOOP (separated for clarity) ---
 import { spawnChest } from './systems/ChestSystem';
@@ -348,7 +267,7 @@ function startGameLoop(
   // other players, and clients would desync if they froze.
   const autoPause = () => {
     if (uiState.isMultiplayer) return;
-    if (isPlaying() && !isGamePaused && !isGameOver && !uiState.showUpgrade) {
+    if (controlsEnabled() && !uiState.dive && !isGamePaused && !isGameOver) {
       setGameState('PAUSED');
     }
   };
@@ -381,8 +300,7 @@ function startGameLoop(
   // jump instead of easing, so smoothing never lags an actual framerate change.
   const DT_SMOOTH = 0.15; // per-frame blend toward the raw delta (~100ms settle)
   const SNAP_DT = 0.008; // >8ms disagreement = real rate change, snap don't ease
-  let netSyncTimer = 0;
-  const NET_SYNC_INTERVAL = 1 / 30; // 30Hz throttled network sync
+  const cadence = new NetworkCadence();
 
   // --- FRAME LIMITER (battery) ---
   // rAF fires at display refresh (120-165Hz on modern screens) — pure battery
@@ -394,14 +312,19 @@ function startGameLoop(
 
   function animate(rafTime: number) {
     requestAnimationFrame(animate);
+    if (renderingSuspended() || document.hidden) {
+      prevFrameTime = nextFrameAt = 0;
+      return;
+    }
 
     const userCap = getFpsLimit(); // 0 = uncapped
-    const inGame = uiState.gameState === 'PLAYING';
+    const inGame =
+      uiState.gameState === 'PLAYING' || (uiState.isMultiplayer && uiState.gameState === 'PAUSED');
     const cap = inGame ? userCap : userCap > 0 ? Math.min(userCap, MENU_FPS) : MENU_FPS;
     if (cap > 0) {
-      const now = performance.now();
+      const now = rafTime;
       const budget = 1000 / cap;
-      if (now < nextFrameAt) return; // skip: too early for the next frame
+      if (now + 0.6 < nextFrameAt) return; // skip: too early for the next frame
       // Drift-free schedule; resync after long stalls (tab switch etc.)
       nextFrameAt = nextFrameAt + budget > now ? nextFrameAt + budget : now + budget;
     }
@@ -410,13 +333,16 @@ function startGameLoop(
     // prevFrameTime only advances on frames that actually run). Guard the first
     // frame and any missing timestamp with a 60fps fallback.
     const frameTime = rafTime || performance.now();
-    const rawDt = Math.min(prevFrameTime ? (frameTime - prevFrameTime) / 1000 : 1 / 60, MAX_DT);
+    const elapsed = prevFrameTime ? Math.max(0, (frameTime - prevFrameTime) / 1000) : 1 / 60;
+    const rawDt = Math.min(elapsed, MAX_DT);
     prevFrameTime = frameTime;
 
     // Low-pass the delta to remove scheduling jitter; snap on real rate changes.
     smoothDt =
       Math.abs(rawDt - smoothDt) > SNAP_DT ? rawDt : smoothDt + (rawDt - smoothDt) * DT_SMOOTH;
     const dt = smoothDt;
+
+    GamepadSystem(frameTime);
 
     // Update FPS counter
     updateFPS(performance.now());
@@ -430,7 +356,7 @@ function startGameLoop(
     // Skip while intentionally capped below its "slow" threshold (menu 30fps /
     // a user 30fps cap) or it would misread the cap as GPU overload.
     if (inGame && (userCap === 0 || userCap >= 60)) {
-      updateDynamicResolution(rawDt);
+      updateDynamicResolution(elapsed);
     }
 
     const isMultiplayer = uiState.isMultiplayer;
@@ -460,10 +386,16 @@ function startGameLoop(
     }
 
     // Check if game should run (not in menu, not paused by upgrade modal, not game over)
+    if (uiState.gameState === 'PLAYING' && !isGameOver) {
+      flushChest(scene);
+      flushDeferredLevelUps();
+    }
     let shouldRunGame = false;
     if (isMultiplayer) {
       shouldRunGame =
-        (uiState.gameState === 'PLAYING' || uiState.gameState === 'PAUSED') && !isGameOver;
+        (uiState.gameState === 'PLAYING' || uiState.gameState === 'PAUSED') &&
+        !isGameOver &&
+        !uiState.networkRecovery;
     } else {
       shouldRunGame =
         isPlaying() &&
@@ -496,7 +428,7 @@ function startGameLoop(
         } catch (e) {
           logLoopError(e);
         }
-      } else {
+      } else if (uiState.gameState !== 'MENU') {
         renderFrame();
       }
       return;
@@ -531,121 +463,118 @@ function startGameLoop(
       PlayerControlSystem(dt);
       _t();
 
-      _t = benchmark.trace('EnemySystem');
-      EnemySystem(dt, scene);
-      _t();
-
-      if (!isMultiplayer || isHost) {
-        _t = benchmark.trace('EnemyAbilitySystem');
-        EnemyAbilitySystem(dt, scene);
-        _t();
-        _t = benchmark.trace('TimelineSpawnerSystem');
-        TimelineSpawnerSystem(dt, scene);
-        _t();
-      }
-
-      // 2. Combat
-      _t = benchmark.trace('WeaponSystem');
-      WeaponSystem(dt, scene);
-      _t();
-
-      if (!isMultiplayer || isHost) {
-        _t = benchmark.trace('CollisionSystem');
-        CollisionSystem(scene);
-        _t();
-      }
-      if (!isMultiplayer) SoloDeathWatchdog();
-
-      // 3. Physics/Visuals
-      _t = benchmark.trace('PhysicsSystem');
-      PhysicsSystem(dt);
-      _t();
-      _t = benchmark.trace('LifecycleSystem');
-      LifecycleSystem(dt, scene);
-      _t();
-
-      // GPU compute systems (no-op placeholders until WebGPU compute lands;
-      // the CPU equivalents below own these updates to avoid double-applying)
-      ParticleComputeSystem(dt, renderer);
-      EnemyComputeSystem(dt, renderer);
-
-      _t = benchmark.trace('ParticleSystem');
-      ParticleSystem(dt, scene);
-      _t();
-      // Loot (XP/credit collection + leveling) is HOST-authoritative in co-op:
-      // clients running it locally double-collected the synced XP mirrors and
-      // triggered duplicate level-ups on top of the host's.
-      if (!isMultiplayer || isHost) {
-        _t = benchmark.trace('LootSystem');
-        LootSystem(dt, scene);
-        _t();
-      }
-      // ...but the instanced XP/credit gems are DRAWN for everyone, or the
-      // joining player sees no orbs at all.
-      _t = benchmark.trace('LootRenderSystem');
-      LootRenderSystem(scene);
-      _t();
-      _t = benchmark.trace('PassiveEffectsSystem');
-      PassiveEffectsSystem(dt);
-      _t();
-      _t = benchmark.trace('OrbitalSystem');
-      OrbitalSystem(dt);
-      _t();
-      _t = benchmark.trace('OverloadSystem');
-      OverloadSystem(dt, scene);
-      _t();
-      _t = benchmark.trace('AnomalySystem');
-      AnomalySystem(dt, scene);
-      _t();
-      _t = benchmark.trace('ShrineSystem');
-      ShrineSystem(dt, scene);
-      _t();
-      _t = benchmark.trace('DestructibleSystem');
-      DestructibleSystem(dt, scene);
-      _t();
-      _t = benchmark.trace('PickupSystem');
-      PickupSystem(scene);
-      _t();
-      _t = benchmark.trace('MapEventSystem');
-      MapEventSystem(dt, scene);
-      _t();
-      _t = benchmark.trace('BreachSystem');
-      BreachSystem(dt, scene);
-      _t();
-      _t = benchmark.trace('updateGateFx');
-      updateGateFx(dt);
-      _t();
-
-      if (!isMultiplayer || isHost) {
-        _t = benchmark.trace('ChestSystem');
-        ChestSystem(dt, scene);
-        _t();
-        _t = benchmark.trace('FinaleBossSystem');
-        FinaleBossSystem(dt, scene);
-        _t();
-        _t = benchmark.trace('CoopSystem');
-        CoopSystem(dt);
-        _t();
+      if (isMultiplayer && waitingForProtocols()) {
+        PhysicsSystem(dt);
+        if (!isHost) NetSmoothingSystem(dt);
       } else {
-        // Client: ease remote players/enemies/boss toward their net targets
-        NetSmoothingSystem(dt);
-        // Cosmetic combat feedback (bullet impacts/flash) so the joiner's fight
-        // feels like single-player; damage/kills stay host-authoritative.
-        ClientCombatFxSystem(dt, scene);
+        if (!isMultiplayer || isHost) {
+          prepareCombatFrame(dt);
+          refreshPartyDifficulty();
+        }
+        _t = benchmark.trace('EnemySystem');
+        EnemySystem(dt, scene);
+        _t();
+
+        if (!isMultiplayer || isHost) {
+          _t = benchmark.trace('EnemyAbilitySystem');
+          EnemyAbilitySystem(dt, scene);
+          _t();
+          _t = benchmark.trace('TimelineSpawnerSystem');
+          TimelineSpawnerSystem(dt, scene);
+          _t();
+        }
+
+        // 2. Combat
+        _t = benchmark.trace('WeaponSystem');
+        WeaponSystem(dt, scene);
+        _t();
+
+        _t = benchmark.trace('OrbitalSystem');
+        OrbitalSystem(dt);
+        _t();
+        // 3. Physics/Visuals
+        _t = benchmark.trace('PhysicsSystem');
+        PhysicsSystem(dt);
+        _t();
+        if (isMultiplayer && !isHost) NetSmoothingSystem(dt);
+        _t = benchmark.trace('CollisionSystem');
+        CollisionSystem(scene, dt);
+        _t();
+        if (!isMultiplayer) SoloDeathWatchdog();
+
+        renderFields(scene);
+        _t = benchmark.trace('LifecycleSystem');
+        LifecycleSystem(dt);
+        _t();
+
+        _t = benchmark.trace('ParticleSystem');
+        ParticleSystem(dt, scene);
+        _t();
+        // Loot (XP/credit collection + leveling) is HOST-authoritative in co-op:
+        // clients running it locally double-collected the synced XP mirrors and
+        // triggered duplicate level-ups on top of the host's.
+        if (!isMultiplayer || isHost) {
+          _t = benchmark.trace('LootSystem');
+          LootSystem(dt, scene);
+          _t();
+        }
+        // ...but the instanced XP/credit gems are DRAWN for everyone, or the
+        // joining player sees no orbs at all.
+        _t = benchmark.trace('LootRenderSystem');
+        LootRenderSystem(scene);
+        _t();
+        _t = benchmark.trace('PassiveEffectsSystem');
+        PassiveEffectsSystem(dt);
+        _t();
+        _t = benchmark.trace('OverloadSystem');
+        OverloadSystem(dt, scene);
+        _t();
+        _t = benchmark.trace('AnomalySystem');
+        AnomalySystem(dt, scene);
+        _t();
+        _t = benchmark.trace('ShrineSystem');
+        ShrineSystem(dt, scene);
+        _t();
+        _t = benchmark.trace('DestructibleSystem');
+        DestructibleSystem(dt, scene);
+        _t();
+        _t = benchmark.trace('PickupSystem');
+        PickupSystem(scene);
+        _t();
+        _t = benchmark.trace('MapEventSystem');
+        MapEventSystem(dt, scene);
+        UplinkSystem(dt, scene);
+        _t();
+        _t = benchmark.trace('BreachSystem');
+        BreachSystem(dt, scene);
+        _t();
+        _t = benchmark.trace('updateGateFx');
+        updateGateFx(dt);
+        _t();
+
+        if (!isMultiplayer || isHost) {
+          _t = benchmark.trace('ChestSystem');
+          ChestSystem(dt, scene);
+          _t();
+          _t = benchmark.trace('FinaleBossSystem');
+          FinaleBossSystem(dt, scene);
+          _t();
+          _t = benchmark.trace('CoopSystem');
+          CoopSystem(dt);
+          _t();
+        }
+        renderCombatEffects(scene, dt);
       }
 
-      // Sync network states (throttled to 30Hz to prevent packet flooding)
-      if (isMultiplayer) {
-        netSyncTimer += dt;
-        if (netSyncTimer >= NET_SYNC_INTERVAL) {
-          netSyncTimer = 0;
-          if (isHost) {
-            sendHostUpdate();
-          } else {
-            sendClientUpdate();
-          }
+      if (isMultiplayer && !isGameOver) {
+        const input = world.with('isLocalPlayer').first?.input;
+        if (cadence.tick(dt, isHost, netDebug.lastSentBytes, input?.x ?? 0, input?.y ?? 0)) {
+          if (isHost) sendHostUpdate();
+          else sendClientUpdate();
         }
       }
+
+      renderProjectiles(scene, dt, !inDive);
 
       // 4. UI & Camera
       // Skipped entirely while this client is jacked in (co-op only — solo
@@ -659,6 +588,7 @@ function startGameLoop(
         _t();
         _t = benchmark.trace('CameraSystem');
         CameraSystem(dt, camera);
+        WayfindingSystem(camera);
         _t();
         _t = benchmark.trace('DamageNumberSystem');
         DamageNumberSystem(dt, camera);
@@ -667,6 +597,7 @@ function startGameLoop(
       _t = benchmark.trace('UISystem');
       UISystem();
       _t();
+      if (!isMultiplayer) tickSoloSave();
     } catch (e) {
       logLoopError(e);
     }

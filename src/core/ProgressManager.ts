@@ -8,6 +8,7 @@
 
 import { showToast, uiState, saveLocal } from './UIState.svelte.ts';
 import { playLevelUp } from './audio';
+import { readJson, readRecord, savedIds, savedNumber } from './storage';
 
 // --- LIFETIME STATS ---
 export interface LifetimeStats {
@@ -47,33 +48,49 @@ const DEFAULT_STATS: LifetimeStats = {
   lastDailyDate: '',
 };
 
-let stats: LifetimeStats = { ...DEFAULT_STATS };
+const stats: LifetimeStats = { ...DEFAULT_STATS };
 let unlocked = new Set<string>();
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
 function load(): void {
-  try {
-    const s = localStorage.getItem(STATS_KEY);
-    if (s) stats = { ...DEFAULT_STATS, ...JSON.parse(s) };
-    const u = localStorage.getItem(UNLOCKS_KEY);
-    if (u) unlocked = new Set(JSON.parse(u));
-  } catch {
-    /* fresh profile */
+  const saved = readRecord(STATS_KEY);
+  for (const key of Object.keys(DEFAULT_STATS) as (keyof LifetimeStats)[]) {
+    if (key === 'lastDailyDate') continue;
+    const value = savedNumber(saved[key]);
+    stats[key] = key === 'damageDealt' || key === 'bestTime' ? value : Math.trunc(value);
   }
+  const date = saved.lastDailyDate;
+  if (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    const parsed = new Date(date);
+    if (Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date) {
+      stats.lastDailyDate = date;
+    }
+  }
+  // A damaged stats record must not discard independently persisted unlocks.
+  unlocked = new Set(
+    savedIds(
+      readJson(UNLOCKS_KEY),
+      ACHIEVEMENTS.map((entry) => entry.id),
+    ),
+  );
+}
+
+function flushProgress(): void {
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = null;
+  saveLocal(STATS_KEY, JSON.stringify(stats));
+  saveLocal(UNLOCKS_KEY, JSON.stringify([...unlocked]));
 }
 
 function save(): void {
   // Debounced — kills/damage tick every frame during hordes.
-  if (saveTimer) return;
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    try {
-      localStorage.setItem(STATS_KEY, JSON.stringify(stats));
-      localStorage.setItem(UNLOCKS_KEY, JSON.stringify([...unlocked]));
-    } catch {
-      /* storage may be unavailable in some embeds */
-    }
-  }, 1000);
+  if (!saveTimer) saveTimer = setTimeout(flushProgress, 1000);
+}
+
+/** Finish a pending debounced write before an explicit profile transfer. */
+export function checkpointProfile() {
+  if (saveTimer) flushProgress();
+  return { stats: { ...stats }, unlocked: [...unlocked] };
 }
 
 export function getLifetimeStats(): LifetimeStats {
@@ -145,7 +162,7 @@ export const ACHIEVEMENTS: AchievementDef[] = [
   {
     id: 'ach_win',
     name: 'SYSTEM CLEANSED',
-    description: 'Win a run (survive to 10:00)',
+    description: 'Win a run by beating the boss or surviving to 10:00',
     progress: (s) => s.wins,
     target: 1,
     unlock: { type: 'character', id: 'flux', label: 'FLUX' },
@@ -225,12 +242,13 @@ export const ACHIEVEMENTS: AchievementDef[] = [
   },
 ];
 
-function checkAchievements(): void {
+function checkAchievements(announce = true): void {
   for (const a of ACHIEVEMENTS) {
     if (unlocked.has(a.id)) continue;
     if (a.progress(stats) >= a.target) {
       unlocked.add(a.id);
       save();
+      if (!announce) continue;
       const suffix = a.unlock ? ` — ${a.unlock.label} UNLOCKED` : '';
       showToast(`🏆 ${a.name}${suffix}`);
       playLevelUp();
@@ -271,12 +289,12 @@ export function getNearestLocked(count: number): { def: AchievementDef; pct: num
 
 // --- EVENT HOOKS (called by game systems) ---
 
-export function recordKill(): void {
-  stats.kills++;
+export function recordKill(count = 1): void {
+  stats.kills += count;
   if (uiState.kills > stats.bestKills) stats.bestKills = uiState.kills;
   // Achievements checked on the cheap events; kills tick constantly, so
   // sample every 25th to keep the hot path free.
-  if (stats.kills % 25 === 0) {
+  if (stats.kills % 25 < count) {
     checkAchievements();
     save();
   }
@@ -298,20 +316,17 @@ export function recordEvolution(): void {
   save();
 }
 
-export function recordCredits(amount: number): void {
+/** Run, daily and optional bonus payouts use one path for the wallet,
+ * lifetime unlocks and the immediate portal save at the end of a run. */
+export function depositCredits(amount: number) {
+  if (!Number.isSafeInteger(amount) || amount <= 0) return;
+  uiState.credits += amount;
   stats.creditsEarned += amount;
-  save();
+  saveLocal('geo_credits', JSON.stringify(uiState.credits));
+  checkAchievements();
+  flushProgress();
 }
 
-/**
- * EXTRACTION BONUS — paid on top of what the run dropped on the floor.
- *
- * Kill drops alone are a trickle (a clean 10-minute clear used to net a few
- * hundred), while the cheapest permanent upgrade is 80 credits and the curve
- * doubles every level. The bonus makes the RUN itself the earner: depth (time
- * survived) and build (final level) both pay, and finishing pays a multiplier
- * on top so extracting is always worth more than dying.
- */
 export function computeExtractionBonus(runTime: number, level: number, victory: boolean): number {
   const minutes = runTime / 60;
   const depth = Math.round(minutes * 120); // 120/min survived
@@ -319,21 +334,8 @@ export function computeExtractionBonus(runTime: number, level: number, victory: 
   return Math.round((depth + build) * (victory ? 2.5 : 1));
 }
 
-/**
- * Credits picked up during a run are worth full value up to a threshold, then
- * a small fraction of the excess.
- *
- * Farming used to be the entire economy: pickups scale with corruption
- * (corruptionCredits) AND with how long you survive AND with how much your
- * build can kill, so a strong player banked ~40,000 in a run while a beginner
- * banked a few hundred. No fixed shop can serve a 40x income spread — it is
- * either unreachable for the beginner or already finished for the expert.
- *
- * Compressing the tail here, and paying properly for extraction above, moves
- * the reward from "how long did you grind" to "how deep did you get and did
- * you get out". A maxed farming run now earns roughly 9x a beginner's run
- * rather than 40x, and finishing a run out-earns farming it.
- */
+// Reward early pickups at full value while keeping extraction valuable
+// on high-kill runs. The same figures appear in the results breakdown.
 export const CREDIT_SOFT_CAP = 600;
 export const CREDIT_EXCESS_RATE = 0.08;
 
@@ -342,19 +344,6 @@ export function applyCreditSoftCap(collected: number): number {
   return CREDIT_SOFT_CAP + Math.round((collected - CREDIT_SOFT_CAP) * CREDIT_EXCESS_RATE);
 }
 
-/**
- * Move this run's collected credits (plus the extraction bonus) into the
- * persistent wallet.
- *
- * This did not exist. `uiState.creditsCollected` ticked up all run and was
- * shown in the HUD, then `resetRun` zeroed it and the wallet never changed —
- * the ONLY thing that ever paid into `uiState.credits` was a daily quest. The
- * shop was effectively unreachable and the "earn 1,000 lifetime credits"
- * achievement (BEAM LANCER) could never fire, because `recordCredits` had no
- * callers either.
- *
- * @returns the breakdown, so the game-over screen can show the payout.
- */
 export function bankRunCredits(
   runTime: number,
   level: number,
@@ -364,37 +353,18 @@ export function bankRunCredits(
   const bonus = computeExtractionBonus(runTime, level, victory);
   const total = collected + bonus;
   uiState.payoutDoubled = false; // a fresh payout is doublable again
-  if (total > 0) {
-    uiState.credits += total;
-    saveLocal('geo_credits', JSON.stringify(uiState.credits));
-    recordCredits(total);
-    checkAchievements();
-  }
+  if (total > 0) depositCredits(total);
+  else flushProgress();
   return { collected, bonus, total };
 }
 
-/**
- * Pay the run's payout a second time, after the player watched a rewarded ad.
- *
- * Rewarded ads are the one placement that costs no retention: the player opts
- * in for value they wanted anyway. Doubling an already-earned payout is the
- * highest-converting version of that in this genre, because the number is
- * already on screen and already feels like theirs.
- *
- * Guarded by `payoutDoubled` rather than trusting the caller — an ad SDK can
- * fire its completion callback more than once, and this writes to the wallet.
- *
- * @returns the credits actually granted (0 if already doubled or nothing owed).
- */
+/** Duplicate ad callbacks must not double-pay. Daily quests stay separate. */
 export function doubleRunPayout(): number {
   if (uiState.payoutDoubled) return 0;
   const amount = Math.max(0, Math.round(uiState.lastPayout.total));
   if (amount <= 0) return 0;
   uiState.payoutDoubled = true;
-  uiState.credits += amount;
-  saveLocal('geo_credits', JSON.stringify(uiState.credits));
-  recordCredits(amount);
-  checkAchievements();
+  depositCredits(amount);
   return amount;
 }
 
@@ -413,7 +383,7 @@ export function recordDailyPlayed(dateKey: string): void {
   stats.dailyStreak = thisDay - prevDay === 86400000 ? stats.dailyStreak + 1 : 1;
   stats.lastDailyDate = dateKey;
   checkAchievements();
-  save();
+  flushProgress();
 }
 
 /** Call once when a run ends (victory or defeat). */
@@ -429,4 +399,15 @@ export function recordRunEnd(runTime: number, level: number, victory: boolean): 
 
 // Initialize on module load
 load();
-checkAchievements();
+checkAchievements(false);
+
+// Flush pending progress before the portal's tab-hide checkpoint.
+if (typeof document !== 'undefined') {
+  document.addEventListener(
+    'visibilitychange',
+    () => {
+      if (document.hidden && saveTimer) flushProgress();
+    },
+    { capture: true },
+  );
+}

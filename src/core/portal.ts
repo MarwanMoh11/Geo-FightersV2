@@ -17,9 +17,11 @@
  * by) a CrazyGames domain, or when `?portal=crazygames` is passed — the latter
  * makes local QA testing possible (the SDK runs in its 'local' environment).
  */
+import { allowsGameHost, frameHosts, isPortalFamily } from './portalHosts';
 import { onStateChange } from './GameState';
-import { uiState } from './UIState.svelte.ts';
-import { muteForBackground, unmuteFromBackground, setPortalMute } from './audio';
+import { isProfileEntry, readProfile } from './profileData';
+import { isRecord, readLocal, storageAvailable, writeLocal } from './storage';
+import { setAdMute, setPortalMute } from './audio';
 
 interface AdCallbacks {
   adStarted?: () => void;
@@ -64,21 +66,23 @@ let adblocked = false;
 
 // --- ENVIRONMENT DETECTION ---
 
-function originsInPlay(): string[] {
-  const origins = [window.location.hostname, document.referrer];
-  try {
-    const ancestors = window.location.ancestorOrigins;
-    if (ancestors) origins.push(...Array.from(ancestors));
-  } catch {
-    /* cross-origin access can throw in exotic embeds */
+function hostsInPlay() {
+  const ancestors: string[] = [];
+  if (window.self !== window.top) {
+    try {
+      ancestors.push(...Array.from(window.location.ancestorOrigins ?? []));
+    } catch {
+      // Parent origins may be unavailable in sandboxed frames.
+    }
+    if (!ancestors.length && document.referrer) ancestors.push(document.referrer);
   }
-  return origins;
+  return frameHosts(location.hostname, ancestors);
 }
 
 function isCrazyGamesEnvironment(): boolean {
   try {
     if (new URLSearchParams(window.location.search).get('portal') === 'crazygames') return true;
-    return originsInPlay().some((o) => /crazygames|1001juegos/i.test(o || ''));
+    return hostsInPlay().some(isPortalFamily);
   } catch {
     return false;
   }
@@ -94,22 +98,10 @@ export function isPortalEmbed(): boolean {
 }
 
 // --- SITELOCK ---
-// Portals require it (stops thieves rehosting the build on shady arcades) but
-// it must never brick legitimate hosts: local dev, our own deploys, and every
-// portal family we submit to. Matching ANY origin in play (own host, referrer,
-// or frame ancestors) passes — portal CDNs serve the files from their own
-// domains while framed by the portal page.
-const SITELOCK_ALLOW =
-  /^(localhost|127\.|10\.|192\.168\.|0\.0\.0\.0)|crazygames|1001juegos|jeuxjeuxjeux|speelspelletjes|1001hry|1001pelit|1001spiele|1001giochi|1001jogos|poki(?:-gdn)?\.|gamedistribution|itch\.(io|zone)|hwcdn\.net|netlify\.app|onrender\.com|github\.io|vercel\.app|hf\.space/i;
-
+// Portal CDNs may serve the files from a different host than the embedding page.
 function sitelockPasses(): boolean {
-  try {
-    const host = window.location.hostname;
-    if (!host || window.location.protocol === 'file:') return true; // local file QA
-    return originsInPlay().some((o) => SITELOCK_ALLOW.test(o || ''));
-  } catch {
-    return true; // never let a detection error brick real players
-  }
+  if (!location.hostname || location.protocol === 'file:') return true;
+  return hostsInPlay().some((host) => allowsGameHost(host, import.meta.env.VITE_GAME_HOSTS));
 }
 
 function showSitelockScreen(): void {
@@ -124,46 +116,45 @@ function showSitelockScreen(): void {
 }
 
 // --- CLOUD SAVES (CrazyGames data module) ---
-// The whole profile (every `geo_*` localStorage key) is mirrored into ONE
-// SDK.data blob. Hydration happens during boot (before any module-load
-// localStorage read); mirroring happens at run boundaries + tab-hide. A
-// timestamp decides conflicts, so the newest device wins.
+// Only profile fields travel between devices. Server overrides, reconnect
+// tickets, device settings and the local sync marker stay on this device.
 const SAVE_BLOB_KEY = 'geofighters_save_v1';
 const SAVE_META_KEY = 'geo_save_synced_at';
-/** Device-specific keys that must never travel between machines. */
-const SYNC_EXCLUDE = new Set(['geo_server_url', SAVE_META_KEY]);
+let canMirror = false;
 
 function hydrateSavesFromPortal(): void {
   if (!sdk?.data) return;
   try {
     const raw = sdk.data.getItem(SAVE_BLOB_KEY);
+    // Never overwrite cloud progress if the SDK failed to read it.
+    canMirror = true;
     if (!raw) return;
-    const blob = JSON.parse(raw) as { savedAt: number; data: Record<string, string> };
-    if (!blob || typeof blob.savedAt !== 'number' || !blob.data) return;
-    const localAt = Number(localStorage.getItem(SAVE_META_KEY) || '0');
-    if (blob.savedAt <= localAt) return; // local profile is same or newer
+    const blob: unknown = JSON.parse(raw);
+    if (!isRecord(blob) || !isRecord(blob.data)) return;
+    const { savedAt } = blob;
+    if (typeof savedAt !== 'number' || !Number.isSafeInteger(savedAt) || savedAt <= 0) return;
+    const localAt = Number(readLocal(SAVE_META_KEY));
+    if (Number.isSafeInteger(localAt) && savedAt <= localAt) return;
+    let restored = false;
     for (const [key, value] of Object.entries(blob.data)) {
-      if (key.startsWith('geo_') && !SYNC_EXCLUDE.has(key)) localStorage.setItem(key, value);
+      if (!isProfileEntry(key, value)) continue;
+      writeLocal(key, value);
+      restored = true;
     }
-    localStorage.setItem(SAVE_META_KEY, String(blob.savedAt));
+    if (restored && storageAvailable()) writeLocal(SAVE_META_KEY, String(savedAt));
   } catch {
-    /* corrupt blob / storage unavailable — play on with local saves */
+    /* corrupt blob / SDK unavailable — play on with local saves */
   }
 }
 
 function mirrorSavesToPortal(): void {
-  if (!sdk?.data) return;
+  if (!sdk?.data || !canMirror) return;
   try {
-    const data: Record<string, string> = {};
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (!key || !key.startsWith('geo_') || SYNC_EXCLUDE.has(key)) continue;
-      const value = localStorage.getItem(key);
-      if (value !== null) data[key] = value;
-    }
+    const data = readProfile();
+    if (!Object.keys(data).length) return;
     const savedAt = Date.now();
     sdk.data.setItem(SAVE_BLOB_KEY, JSON.stringify({ savedAt, data }));
-    localStorage.setItem(SAVE_META_KEY, String(savedAt));
+    if (storageAvailable()) writeLocal(SAVE_META_KEY, String(savedAt));
   } catch {
     /* best-effort */
   }
@@ -195,11 +186,15 @@ export function bootPortal(): Promise<boolean> {
   }
   if (!isCrazyGamesEnvironment()) return Promise.resolve(true);
 
-  initPromise = (async () => {
+  let expired = false;
+  const init = (async () => {
     await loadSdkScript();
+    if (expired) return;
     const candidate = window.CrazyGames?.SDK;
     if (!candidate) throw new Error('CrazyGames SDK missing after script load');
     await candidate.init();
+    // Once the app has started, late hydration would overwrite active progress.
+    if (expired) return;
     sdk = candidate;
     sdk.game.loadingStart();
     hydrateSavesFromPortal();
@@ -216,8 +211,15 @@ export function bootPortal(): Promise<boolean> {
 
   // 6s ceiling: a slow portal SDK must never keep players staring at a
   // dead loading screen.
-  const timeout = new Promise<void>((resolve) => setTimeout(resolve, 6000));
-  return Promise.race([initPromise, timeout]).then(() => true);
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      expired = true;
+      resolve();
+    }, 6000);
+  });
+  initPromise = Promise.race([init, timeout]).finally(() => clearTimeout(timer));
+  return initPromise.then(() => true);
 }
 
 /** Signal that loading finished (hides the portal's own loading overlay). */
@@ -247,7 +249,12 @@ function wireGameplayEvents(): void {
         // is NOT requested here — the game-over screen offers a rewarded
         // SECOND CHANCE first; the interstitial runs when the player taps
         // through (see GameOverModal), so the two never collide.
-        if (uiState.isVictory) sdk.game.happytime();
+        // A static UIState import would read the local profile before hydration.
+        void import('./UIState.svelte.ts')
+          .then(({ uiState }) => {
+            if (uiState.isVictory) sdk?.game.happytime();
+          })
+          .catch((err) => console.warn('[Portal] celebration failed:', err));
         mirrorSavesToPortal();
       } else if (oldState === 'PLAYING') {
         mirrorSavesToPortal(); // pause/menu exits checkpoint the profile too
@@ -286,61 +293,59 @@ function wirePortalSettings(): void {
 const MIDGAME_AD_COOLDOWN_MS = 3 * 60 * 1000;
 let lastMidgameAdAt = 0;
 
-/** Show a midroll ad, muting the game while it plays. Safe no-op without SDK. */
-export function requestMidgameAd(onDone?: () => void): void {
-  if (!sdk || Date.now() - lastMidgameAdAt < MIDGAME_AD_COOLDOWN_MS) {
-    onDone?.();
+// Every request settles once, including interrupted ads, repeated callbacks
+// and a blocked SDK that never calls us back. Only completion earns a reward.
+let adInFlight = false;
+function requestAd(kind: 'midgame' | 'rewarded', success: () => void, fail: () => void) {
+  if (!sdk || adInFlight) {
+    fail();
     return;
   }
-  lastMidgameAdAt = Date.now();
-  const finish = () => {
-    unmuteFromBackground();
-    onDone?.();
+  adInFlight = true;
+  let done = false;
+  const finish = (paid: boolean) => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    adInFlight = false;
+    setAdMute(false);
+    if (paid) success();
+    else fail();
   };
+  let timer = setTimeout(() => finish(false), 15000);
   try {
-    sdk.ad.requestAd('midgame', {
-      adStarted: () => muteForBackground(),
-      adFinished: finish,
-      adError: finish,
+    sdk.ad.requestAd(kind, {
+      adStarted: () => {
+        if (done) return;
+        setAdMute(true);
+        clearTimeout(timer);
+        timer = setTimeout(() => finish(false), 180000);
+      },
+      adFinished: () => finish(true),
+      adError: () => finish(false),
     });
-  } catch (e) {
-    console.warn('[Portal] midgame ad request failed:', e);
-    finish();
+  } catch {
+    finish(false);
   }
 }
 
-/**
- * Whether a rewarded ad can plausibly be offered (portal present, no
- * adblock). Used to hide reward buttons instead of showing ones that fail.
- */
+export function requestMidgameAd(onDone: () => void = () => {}): void {
+  if (!sdk || Date.now() - lastMidgameAdAt < MIDGAME_AD_COOLDOWN_MS) {
+    onDone();
+    return;
+  }
+  lastMidgameAdAt = Date.now();
+  requestAd('midgame', onDone, onDone);
+}
+
 export function isRewardedAvailable(): boolean {
   return !!sdk && !adblocked;
 }
 
-/**
- * Request a rewarded ad. `onReward` fires ONLY after the ad completed
- * (portal rule: never reward on adError); `onFail` fires on error so the
- * caller can fall back gracefully.
- */
-export function requestRewardedAd(onReward: () => void, onFail?: () => void): void {
-  if (!sdk) {
-    onFail?.();
+export function requestRewardedAd(onReward: () => void, onFail: () => void = () => {}): void {
+  if (!isRewardedAvailable()) {
+    onFail();
     return;
   }
-  try {
-    sdk.ad.requestAd('rewarded', {
-      adStarted: () => muteForBackground(),
-      adFinished: () => {
-        unmuteFromBackground();
-        onReward();
-      },
-      adError: () => {
-        unmuteFromBackground();
-        onFail?.();
-      },
-    });
-  } catch (e) {
-    console.warn('[Portal] rewarded ad request failed:', e);
-    onFail?.();
-  }
+  requestAd('rewarded', onReward, onFail);
 }

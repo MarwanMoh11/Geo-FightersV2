@@ -112,6 +112,14 @@ export function offerProtocolChoice(): void {
     const idx = Math.floor(Math.random() * pool.length);
     picks.push(pool.splice(idx, 1)[0].id);
   }
+  // Keep two of the random offers and the same number of random draws.
+  // The first card is also the default for keyboard and controller users.
+  uiState.showProtocolTip = uiState.showOnboarding && !uiState.isMultiplayer && !uiState.isDailyRun;
+  if (uiState.showProtocolTip) {
+    const index = picks.indexOf('vampiric_cache');
+    if (index > 0) picks[index] = picks[0];
+    picks[0] = 'vampiric_cache';
+  }
   uiState.protocolChoices = picks;
   uiState.showProtocolChoice = true;
 }
@@ -120,6 +128,7 @@ export function offerProtocolChoice(): void {
 export function selectProtocol(id: string): void {
   const proto = getProtocol(id);
   uiState.showProtocolChoice = false;
+  uiState.showProtocolTip = false;
   uiState.protocolChoices = [];
   if (!proto) return;
 

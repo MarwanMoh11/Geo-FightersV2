@@ -11,26 +11,43 @@
 //   • A PLACE, NOT A VOID — a distant server-rack skyline and platform
 //     under-glow surround the arena (medium+ tiers).
 //
-// Performance: everything is static and merged where it repeats. Collision
-// stays 100% data-driven from LevelData obstacles; visuals here are free to
-// be sculptural because Rapier never sees them.
+// Repeated scenery is merged. ArenaCollision uses LevelData footprints,
+// independently of the detail in the scene meshes.
 
 import * as THREE from 'three';
 import * as BufferGeometryUtils from 'three/addons/utils/BufferGeometryUtils.js';
-import { getCurrentLevel, PIT_GATES, type Obstacle, type LevelConfig } from '../core/LevelData';
-import { createStaticCuboid, isRapierInitialized } from '../core/RapierWorld';
+import { makeCoreDeck, makeCoreBanks } from './dataCore';
+import {
+  LEVEL_DATA_CORE,
+  LEVEL_THE_PIT,
+  getCurrentLevel,
+  PIT_GATES,
+  type Obstacle,
+  type LevelConfig,
+} from '../core/LevelData';
 import { dlog } from '../core/debug';
 import { getQualityProfile } from '../core/quality';
 import { onSettingsChange } from '../core/SettingsManager';
+import { TRACK_HALF_WIDTH } from './eventSites';
+import {
+  caseTexture,
+  entranceSpill,
+  makeDeck,
+  reactorSeal,
+  roofTexture,
+  trackTexture,
+  wallTexture,
+} from './arenaArt';
 
 // Store references for cleanup
 let groundMesh: THREE.Mesh | null = null;
 const obstacleMeshes: THREE.Object3D[] = [];
+const qualityListeners: Array<() => void> = [];
+let doorwayLight: THREE.Texture | undefined;
+let canopyMaterial: THREE.MeshLambertMaterial | undefined;
 
 // --- PALETTE (one voice for the whole arena) ---
 const C = {
-  floor: 0x11141d,
-  floorTrace: 0x1d4550, // circuit traces baked into the floor texture
   wall: 0x171b26,
   wallDark: 0x0e1119,
   metal: 0x232a3a,
@@ -38,7 +55,6 @@ const C = {
   trimDim: 0x0d4a55,
   gateIdle: 0x0d4a55,
   gateHot: 0xff3d77,
-  laneEdge: 0x11525e,
   armory: 0xff8c3a,
   bank: 0xffcc33,
   substation: 0x9dff57,
@@ -81,94 +97,6 @@ function loadTexture(url: string, repeatX = 1, repeatY = repeatX): THREE.Texture
   return tex;
 }
 
-// --- PROCEDURAL TEXTURES (canvas — zero downloads, zero network) ---
-
-/** Circuit-board floor tile: dark base, faint grid, sparse emissive traces. */
-function makeCircuitTexture(): THREE.Texture {
-  const size = 256;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-
-  ctx.fillStyle = '#11141d';
-  ctx.fillRect(0, 0, size, size);
-
-  // Fine grid (barely-there — a motion reference while sprinting)
-  ctx.strokeStyle = 'rgba(66, 84, 110, 0.14)';
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= size; i += 32) {
-    ctx.beginPath();
-    ctx.moveTo(i, 0);
-    ctx.lineTo(i, size);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(0, i);
-    ctx.lineTo(size, i);
-    ctx.stroke();
-  }
-
-  // Panel seams (heavier lines on a coarser rhythm)
-  ctx.strokeStyle = 'rgba(8, 10, 16, 0.9)';
-  ctx.lineWidth = 3;
-  for (let i = 0; i <= size; i += 128) {
-    ctx.beginPath();
-    ctx.moveTo(i, 0);
-    ctx.lineTo(i, size);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(0, i);
-    ctx.lineTo(size, i);
-    ctx.stroke();
-  }
-
-  // Sparse circuit traces with via-dots (deterministic layout, tiles cleanly)
-  ctx.strokeStyle = 'rgba(52, 160, 178, 0.16)';
-  ctx.fillStyle = 'rgba(52, 160, 178, 0.28)';
-  ctx.lineWidth = 2;
-  const traces = [
-    [16, 48, 112, 48, 112, 112],
-    [208, 16, 208, 80, 144, 80],
-    [48, 208, 48, 144, 96, 144],
-    [176, 208, 176, 176, 240, 176],
-  ];
-  for (const t of traces) {
-    ctx.beginPath();
-    ctx.moveTo(t[0], t[1]);
-    ctx.lineTo(t[2], t[3]);
-    ctx.lineTo(t[4], t[5]);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(t[4], t[5], 3.5, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
-  return tex;
-}
-
-/** Radial vignette: transparent center → dark edges. Composes the arena. */
-function makeVignetteTexture(): THREE.Texture {
-  const size = 256;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const g = ctx.createRadialGradient(128, 128, 40, 128, 128, 132);
-  g.addColorStop(0, 'rgba(0,0,0,0)');
-  g.addColorStop(0.72, 'rgba(0,0,0,0.05)');
-  g.addColorStop(1, 'rgba(0,0,0,0.42)');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, size, size);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
 // Shared fallback materials (generic obstacles / debug sandbox)
 let wallMaterial: THREE.MeshStandardMaterial | null = null;
 let propMaterial: THREE.MeshStandardMaterial | null = null;
@@ -197,7 +125,12 @@ const CUSTOM_IDS = new Set([
  */
 export function initLevel(scene: THREE.Scene): void {
   const level = getCurrentLevel();
-  const isPit = level.name === 'THE PIT';
+  if (groundMesh) disposeLevel(scene);
+  const core = level === LEVEL_DATA_CORE;
+  const isPit = level === LEVEL_THE_PIT || core;
+  C.trim = core ? 0xbd82ff : 0x36e6ff;
+  C.trimDim = core ? 0x633981 : 0x0d4a55;
+  C.gateIdle = C.trimDim;
 
   dlog(`[LEVEL] Initializing: ${level.name}`);
   dlog(`[LEVEL] Map size: ${level.mapWidth}x${level.mapHeight}`);
@@ -210,40 +143,33 @@ export function initLevel(scene: THREE.Scene): void {
   createGround(scene, level, isPit);
 
   if (isPit) {
-    buildPitFloorDressing(scene, level);
+    const base = level.obstacles.find((o) => o.id === 'statue_base');
+    if (base) {
+      buildPitFloorDressing(scene, base);
+      buildTheCore(scene, base);
+    }
     buildPitWalls(scene, level);
     buildPitGates(scene);
-    buildMaglevLane(scene, level);
-    buildTheCore(scene);
+    if (core) {
+      const servers = makeCoreBanks(level);
+      scene.add(servers);
+      obstacleMeshes.push(servers);
+    } else buildMaglevLane(scene, level);
     buildVaults(scene);
     buildDepotsAndContainers(scene);
     buildVoidSurround(scene, level);
   }
 
-  // Spawn obstacles: physics ALWAYS from data; generic visuals only for
-  // obstacles without a sculpted counterpart above.
+  // Only obstacles without a sculpted counterpart need generic visuals.
   for (const obstacle of level.obstacles) {
-    if (!isPit || !CUSTOM_IDS.has(obstacle.id)) {
+    if (!isPit || (!CUSTOM_IDS.has(obstacle.id) && !obstacle.id.startsWith('core_'))) {
       spawnObstacle(scene, obstacle);
-    }
-    if (obstacle.blocking && isRapierInitialized()) {
-      const height = obstacle.height ?? (obstacle.type === 'wall' ? 6 : 3);
-      createStaticCuboid(
-        obstacle.x,
-        obstacle.z,
-        obstacle.width / 2,
-        height / 2,
-        obstacle.depth / 2,
-      );
     }
   }
 
   addArenaLighting(scene);
 
   dlog(`[LEVEL] Initialization complete`);
-  if (isRapierInitialized()) {
-    dlog(`[LEVEL] ${level.obstacles.filter((o) => o.blocking).length} physics colliders created`);
-  }
 }
 
 /**
@@ -251,79 +177,42 @@ export function initLevel(scene: THREE.Scene): void {
  * levels (debug sandbox) fall back to their declared file texture.
  */
 function createGround(scene: THREE.Scene, level: LevelConfig, isPit: boolean): void {
-  if (groundMesh) {
-    scene.remove(groundMesh);
-    groundMesh.geometry.dispose();
-    if (groundMesh.material instanceof THREE.Material) groundMesh.material.dispose();
-  }
-
-  const groundGeometry = new THREE.PlaneGeometry(level.mapWidth, level.mapHeight);
-  const groundMaterial = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    roughness: 0.88,
-    metalness: 0.22,
-  });
-
+  const low = getQualityProfile().tier === 'low';
   if (isPit) {
-    const tex = makeCircuitTexture();
-    tex.repeat.set(level.mapWidth / 16, level.mapHeight / 16);
-    groundMaterial.map = tex;
-  } else if (level.groundTexture) {
-    groundMaterial.map = loadTexture(level.groundTexture, level.mapWidth / 40);
-    groundMaterial.color.setHex(0x565a68);
+    groundMesh = level === LEVEL_DATA_CORE ? makeCoreDeck(level, low) : makeDeck(level, low);
   } else {
-    groundMaterial.color.setHex(level.backgroundColor);
+    const groundMaterial = new THREE.MeshStandardMaterial({
+      roughness: 0.88,
+      metalness: 0.22,
+      color: level.groundTexture ? 0x565a68 : level.backgroundColor,
+      map: level.groundTexture ? loadTexture(level.groundTexture, level.mapWidth / 40) : null,
+    });
+    groundMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(level.mapWidth, level.mapHeight),
+      groundMaterial,
+    );
   }
-
-  groundMesh = new THREE.Mesh(groundGeometry, groundMaterial);
+  groundMesh.name = level === LEVEL_DATA_CORE ? 'data-core-floor' : 'pit-floor';
   groundMesh.rotation.x = -Math.PI / 2;
-  groundMesh.position.y = 0;
   groundMesh.receiveShadow = true;
   scene.add(groundMesh);
 }
 
-// Decal discipline (mobile z-fight guard): ground decals never write depth;
-// painter's order (renderOrder 1..4) layers them over the ground instead.
-function decal(mesh: THREE.Mesh, order: number): THREE.Mesh {
-  (mesh.material as THREE.Material).depthWrite = false;
-  mesh.renderOrder = order;
-  return mesh;
-}
-
-/** Vignette + reactor ring: the radial composition of the whole arena. */
-function buildPitFloorDressing(scene: THREE.Scene, level: LevelConfig): void {
-  // Edge vignette darkens toward the walls → the center reads bright
-  const vignette = new THREE.Mesh(
-    new THREE.PlaneGeometry(level.mapWidth, level.mapHeight),
-    new THREE.MeshBasicMaterial({ map: makeVignetteTexture(), transparent: true }),
+/** One translucent overlay, below blob shadows and interactive markers. */
+function buildPitFloorDressing(scene: THREE.Scene, base: Obstacle): void {
+  const seal = new THREE.Mesh(
+    new THREE.PlaneGeometry(28, 28),
+    new THREE.MeshBasicMaterial({
+      map: reactorSeal(getQualityProfile().tier === 'low'),
+      transparent: true,
+      depthWrite: false,
+    }),
   );
-  vignette.rotation.x = -Math.PI / 2;
-  vignette.position.y = 0.015;
-  decal(vignette, 1);
-  scene.add(vignette);
-  obstacleMeshes.push(vignette);
-
-  // Reactor seal: concentric rings around THE CORE plinth (0, -20)
-  const ringSpecs = [
-    { r0: 10.4, r1: 11.0, opacity: 0.5 },
-    { r0: 13.2, r1: 13.4, opacity: 0.22 },
-  ];
-  for (const s of ringSpecs) {
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(s.r0, s.r1, 64),
-      new THREE.MeshBasicMaterial({
-        color: C.trim,
-        transparent: true,
-        opacity: s.opacity,
-        blending: THREE.AdditiveBlending,
-      }),
-    );
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.set(0, 0.03, -20);
-    decal(ring, 2);
-    scene.add(ring);
-    obstacleMeshes.push(ring);
-  }
+  seal.rotation.x = -Math.PI / 2;
+  seal.position.set(base.x, 0.008, base.z);
+  seal.renderOrder = -1;
+  scene.add(seal);
+  obstacleMeshes.push(seal);
 }
 
 /**
@@ -332,7 +221,7 @@ function buildPitFloorDressing(scene: THREE.Scene, level: LevelConfig): void {
  */
 function buildPitWalls(scene: THREE.Scene, level: LevelConfig): void {
   const half = level.mapWidth / 2;
-  const H = 10; // visual wall height (collider is 9 — close enough to read)
+  const H = 10; // visual wall height
   const T = 6; // wall thickness
   const _m = new THREE.Matrix4();
 
@@ -340,18 +229,33 @@ function buildPitWalls(scene: THREE.Scene, level: LevelConfig): void {
   const pilasterParts: THREE.BufferGeometry[] = [];
   const trimParts: THREE.BufferGeometry[] = [];
 
-  // Base slabs (n/s/e/w)
-  const slabs = [
-    { x: 0, z: -half - T / 2, w: level.mapWidth + T * 2, d: T },
-    { x: 0, z: half + T / 2, w: level.mapWidth + T * 2, d: T },
-    { x: half + T / 2, z: 0, w: T, d: level.mapHeight },
-    { x: -half - T / 2, z: 0, w: T, d: level.mapHeight },
-  ];
-  for (const s of slabs) {
-    const g = new THREE.BoxGeometry(s.w, H, s.d);
-    _m.makeTranslation(s.x, H / 2, s.z);
-    g.applyMatrix4(_m);
-    baseParts.push(g);
+  // The rail passes under each end wall. Keep the two lintels and both
+  // jambs outside the playable surface, in the existing wall batches.
+  const slab = (x: number, z: number, length: number, side: boolean, clearance = 0) => {
+    const g = new THREE.BoxGeometry(length, H - clearance, T);
+    const uv = g.attributes.uv;
+    for (let i = 0; i < uv.count; i++)
+      uv.setX(i, uv.getX(i) * Math.max(1, Math.round(length / 12)));
+    if (side) g.rotateY(Math.PI / 2);
+    baseParts.push(g.translate(x, (H + clearance) / 2, z));
+  };
+  const slot = TRACK_HALF_WIDTH + 0.55;
+  const sideLength = level.mapHeight / 2 - slot;
+  for (const sign of [-1, 1]) {
+    const x = sign * (half + T / 2);
+    slab(0, sign * (level.mapHeight / 2 + T / 2), level.mapWidth + T * 2, false);
+    if (level === LEVEL_DATA_CORE) {
+      slab(x, 0, level.mapHeight, true);
+      continue;
+    }
+    slab(x, 0, 2 * slot, true, 3.15);
+    for (const end of [-1, 1]) {
+      const jamb = end * (slot + 0.36);
+      slab(x, end * (slot + sideLength / 2), sideLength, true);
+      pilasterParts.push(new THREE.BoxGeometry(T, 0.46, 0.76).translate(x, H + 0.23, jamb));
+      trimParts.push(new THREE.BoxGeometry(T - 0.6, 0.08, 0.19).translate(x, H + 0.5, jamb));
+      trimParts.push(new THREE.BoxGeometry(0.18, 3.1, 0.22).translate(sign * half, 1.55, jamb));
+    }
   }
 
   // Pilasters every 10u along each inner face, skipping the gate openings
@@ -364,6 +268,7 @@ function buildPitWalls(scene: THREE.Scene, level: LevelConfig): void {
       { x: half - 0.5, z: a }, // east
       { x: -half + 0.5, z: a }, // west
     ]) {
+      if (side.z === 0) continue; // Keep the train tunnel clear.
       const g = new THREE.BoxGeometry(1.6, H + 0.8, 1.6);
       _m.makeTranslation(side.x, (H + 0.8) / 2, side.z);
       g.applyMatrix4(_m);
@@ -407,7 +312,7 @@ function buildPitWalls(scene: THREE.Scene, level: LevelConfig): void {
 
   const base = new THREE.Mesh(
     BufferGeometryUtils.mergeGeometries(baseParts),
-    new THREE.MeshStandardMaterial({ color: C.wall, roughness: 0.65, metalness: 0.35 }),
+    new THREE.MeshLambertMaterial({ map: wallTexture() }),
   );
   base.receiveShadow = true;
   scene.add(base);
@@ -554,111 +459,121 @@ export function updateGateFx(dt: number): void {
 }
 
 // --- MAGLEV LANE ---
-// A recessed service channel crossing z=0: dark bed + dashed edge lights.
-let laneDashMat: THREE.MeshBasicMaterial | null = null;
-let laneBedMat: THREE.MeshBasicMaterial | null = null;
+// The train travels towards +X. Reuse the impact test's exact half-width
+// so the warning, the idle lane and the actual danger zone always agree.
+let rail:
+  | {
+      material: THREE.MeshLambertMaterial;
+      idle: THREE.Texture;
+      warning: THREE.Texture;
+    }
+  | undefined;
 
 function buildMaglevLane(scene: THREE.Scene, level: LevelConfig): void {
-  const _m = new THREE.Matrix4();
-
-  // Channel bed: slightly darker strip — reads as recessed
-  laneBedMat = new THREE.MeshBasicMaterial({
-    color: 0x080a10,
-    transparent: true,
-    opacity: 0.55,
-    depthWrite: false,
-  });
-  const bed = new THREE.Mesh(new THREE.PlaneGeometry(level.mapWidth, 5), laneBedMat);
+  const idle = trackTexture(level.mapWidth, false);
+  const warning = trackTexture(level.mapWidth, true);
+  const material = new THREE.MeshLambertMaterial({ map: idle, depthWrite: false });
+  rail = { idle, warning, material };
+  const bed = new THREE.Mesh(
+    new THREE.PlaneGeometry(level.mapWidth, TRACK_HALF_WIDTH * 2),
+    material,
+  );
   bed.rotation.x = -Math.PI / 2;
-  bed.position.set(0, 0.02, 0);
-  bed.renderOrder = 2;
+  bed.position.y = 0.008;
+  bed.receiveShadow = true;
+  bed.renderOrder = 1;
   scene.add(bed);
   obstacleMeshes.push(bed);
-
-  // Edge dashes: small emissive ticks every 5u along both edges
-  const dashParts: THREE.BufferGeometry[] = [];
-  for (let x = -level.mapWidth / 2 + 3; x <= level.mapWidth / 2 - 3; x += 5) {
-    for (const z of [-2.5, 2.5]) {
-      const g = new THREE.BoxGeometry(1.6, 0.07, 0.3);
-      _m.makeTranslation(x, 0.05, z);
-      g.applyMatrix4(_m);
-      dashParts.push(g);
-    }
-  }
-  laneDashMat = new THREE.MeshBasicMaterial({ color: C.laneEdge, depthWrite: false });
-  const dashes = new THREE.Mesh(BufferGeometryUtils.mergeGeometries(dashParts), laneDashMat);
-  dashes.renderOrder = 3;
-  scene.add(dashes);
-  obstacleMeshes.push(dashes);
 }
 
-// MAGLEV RUN event hook: the lane flares white-hot during the telegraph
-/**
- * Toggle the maglev lane glow on or off for the MAGLEV RUN event telegraph.
- *
- * @param {boolean} on - true to flare the lane white-hot, false to restore idle
- */
 export function setRailGlow(on: boolean): void {
-  if (laneDashMat) laneDashMat.color.setHex(on ? 0xaef8ff : C.laneEdge);
-  if (laneBedMat) {
-    laneBedMat.color.setHex(on ? 0x5b1220 : 0x080a10);
-    laneBedMat.opacity = on ? 0.75 : 0.55;
-  }
+  if (rail) rail.material.map = on ? rail.warning : rail.idle;
 }
 
 // --- THE CORE ---
-// Center monument: layered pedestal, twin tilted energy rings, floating
-// octahedron heart. The arena's landmark and light source.
-function buildTheCore(scene: THREE.Scene): void {
+// The square foundation follows the collision footprint. An eight-sided
+// inducer and its luminous windings support the suspended, faceted heart.
+// All fixed industrial parts are grouped into two material batches.
+function buildTheCore(scene: THREE.Scene, base: Obstacle): void {
   const core = new THREE.Group();
-  core.position.set(0, 0, -20); // atop the statue_base collider
-
-  const plinth = new THREE.Mesh(
-    new THREE.CylinderGeometry(4.6, 5.4, 1.2, 8),
-    new THREE.MeshStandardMaterial({ color: C.metal, roughness: 0.4, metalness: 0.8 }),
-  );
-  plinth.position.y = 0.6;
-  plinth.castShadow = false;
-  core.add(plinth);
-
-  const column = new THREE.Mesh(
-    new THREE.CylinderGeometry(1.5, 2.4, 4.4, 8),
-    new THREE.MeshStandardMaterial({ color: C.wallDark, roughness: 0.35, metalness: 0.85 }),
-  );
-  column.position.y = 3.2;
-  core.add(column);
-
-  for (const [tilt, y, r] of [
-    [0.5, 7.2, 3.4],
-    [-0.7, 8.4, 2.5],
+  core.position.set(base.x, 0, base.z);
+  core.scale.set(base.width / 10, 1, base.depth / 10);
+  const metal: THREE.BufferGeometry[] = [];
+  const light: THREE.BufferGeometry[] = [];
+  function part(batch: THREE.BufferGeometry[], shape: THREE.BufferGeometry, tint: number) {
+    const count = shape.attributes.position.count;
+    const color = new THREE.Color(tint);
+    const colors = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) color.toArray(colors, i * 3);
+    shape.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    batch.push(shape);
+  }
+  const box = (x: number, y: number, z: number, w: number, h: number, d: number) =>
+    new THREE.BoxGeometry(w, h, d).translate(x, y, z);
+  const disk = (y: number, r: number, b: number, h: number) =>
+    new THREE.CylinderGeometry(r, b, h, 8).rotateY(Math.PI / 8).translate(0, y, 0);
+  part(metal, box(0, 0.36, 0, 10, 0.72, 10), 0x0d1a31);
+  part(light, box(0, 0.76, 0, 9.96, 0.08, 9.96), 0x137490);
+  part(metal, box(0, 0.94, 0, 9.66, 0.29, 9.66), 0x1b3657);
+  part(metal, disk(1.28, 4.48, 4.9, 0.42), 0x405674);
+  part(metal, disk(1.55, 4.12, 4.12, 0.19), 0x091a30);
+  part(light, disk(1.68, 3.78, 3.78, 0.09), 0x0a6487);
+  part(metal, disk(1.85, 3.28, 3.58, 0.32), 0x162b48);
+  part(metal, disk(2.86, 1.75, 2.5, 1.9), 0x284768);
+  part(light, disk(3.93, 1.69, 1.69, 0.26), 0x3be9ff);
+  part(metal, disk(4.19, 2.2, 1.77, 0.26), 0x42678d);
+  part(light, disk(4.35, 1.87, 1.87, 0.08), 0x118fbe);
+  part(light, disk(4.42, 1.3, 1.3, 0.08), 0xa5faff);
+  for (let i = 0; i < 8; i++) {
+    const angle = (Math.PI * i) / 4;
+    part(metal, box(0, 1.95, 3.04, 0.86, 0.45, 1.6).rotateY(angle), 0x2d4766);
+    part(light, box(0, 2.19, 3.16, 0.24, 0.04, 0.98).rotateY(angle), 0x34bcd9);
+    if (i % 2) continue;
+    // Raised corner clamps protect the rings without protruding past 5u.
+    part(metal, box(4.02, 1.5, 4.02, 1.3, 1.12, 1.3).rotateY(angle), 0x395370);
+    part(metal, box(4.02, 2.1, 4.02, 0.98, 0.14, 0.98).rotateY(angle), 0x0c1c36);
+    part(light, box(4.02, 2.19, 4.02, 0.73, 0.07, 0.19).rotateY(angle), 0x4cdff9);
+  }
+  for (const [tilt, turn, r] of [
+    [0.62, 0.6, 3.19],
+    [-0.64, 0.25, 2.72],
   ]) {
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(r, 0.14, 8, 40),
-      new THREE.MeshBasicMaterial({ color: C.trim, transparent: true, opacity: 0.85 }),
-    );
-    ring.position.y = y;
-    ring.rotation.x = Math.PI / 2 + tilt;
-    core.add(ring);
+    const loop = new THREE.TorusGeometry(r, 0.067, 5, 48);
+    loop
+      .rotateX(Math.PI / 2 + tilt)
+      .rotateY(turn)
+      .translate(0, 6.9, 0);
+    part(light, loop, r > 3 ? 0x2495df : 0x54e6ff);
+  }
+  for (const [pieces, material] of [
+    [
+      metal,
+      new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.58, metalness: 0.48 }),
+    ],
+    [light, new THREE.MeshBasicMaterial({ vertexColors: true })],
+  ] as const) {
+    const geometry = BufferGeometryUtils.mergeGeometries(pieces);
+    for (const piece of pieces) piece.dispose();
+    core.add(new THREE.Mesh(geometry, material));
   }
 
-  const heart = new THREE.Mesh(
-    new THREE.OctahedronGeometry(1.5),
-    new THREE.MeshBasicMaterial({ color: 0x9df4ff }),
-  );
-  heart.position.y = 7.8;
+  const gem = new THREE.OctahedronGeometry(1.86);
+  gem.scale(1, 1.36, 1).rotateX(0.32).rotateZ(-0.24);
+  const colors = new Float32Array(gem.attributes.position.count * 3);
+  const facets = [0x3edaff, 0x0877b5, 0x16a9fa, 0x76ebff, 0xc9ffff, 0x3dc3ff, 0x047eb7, 0x1772d4];
+  for (let i = 0; i < gem.attributes.position.count; i++)
+    new THREE.Color(facets[Math.floor(i / 3)]).toArray(colors, i * 3);
+  gem.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  const heart = new THREE.Mesh(gem, new THREE.MeshBasicMaterial({ vertexColors: true }));
+  heart.position.y = 6.94;
   core.add(heart);
-  const shell = new THREE.Mesh(
-    new THREE.OctahedronGeometry(2.4, 1),
-    new THREE.MeshBasicMaterial({
-      color: C.trim,
-      wireframe: true,
-      transparent: true,
-      opacity: 0.4,
-    }),
+  const cage = new THREE.Mesh(
+    gem.clone(),
+    new THREE.MeshBasicMaterial({ color: 0x7feeff, wireframe: true }),
   );
-  shell.position.y = 7.8;
-  core.add(shell);
-
+  cage.scale.setScalar(1.2);
+  cage.position.copy(heart.position);
+  core.add(cage);
   scene.add(core);
   obstacleMeshes.push(core);
 }
@@ -738,8 +653,9 @@ function addDoorway(
     new THREE.PlaneGeometry(doorW + 3.2, 4.8),
     new THREE.MeshBasicMaterial({
       color: accent,
+      map: (doorwayLight ??= entranceSpill()),
       transparent: true,
-      opacity: 0.11,
+      opacity: 0.25,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     }),
@@ -748,6 +664,10 @@ function addDoorway(
   apron.position.set(0, 0.045, face + 2.7);
   apron.renderOrder = 3;
   g.add(apron);
+}
+
+function roofMaterial(accent: number) {
+  return new THREE.MeshLambertMaterial({ map: roofTexture(accent) });
 }
 
 // --- CORNER VAULTS ---
@@ -800,10 +720,7 @@ function buildVaults(scene: THREE.Scene): void {
     }
 
     // Accent cornice
-    const strip = new THREE.Mesh(
-      new THREE.BoxGeometry(16.3, 0.34, 14.3),
-      new THREE.MeshBasicMaterial({ color: C.armory }),
-    );
+    const strip = new THREE.Mesh(new THREE.BoxGeometry(16.3, 0.34, 14.3), roofMaterial(C.armory));
     strip.position.y = 8.2;
     g.add(strip);
 
@@ -836,10 +753,7 @@ function buildVaults(scene: THREE.Scene): void {
     cornice.position.y = 9.9;
     cornice.castShadow = false;
     g.add(cornice);
-    const strip = new THREE.Mesh(
-      new THREE.BoxGeometry(17.6, 0.36, 14.2),
-      new THREE.MeshBasicMaterial({ color: C.bank }),
-    );
+    const strip = new THREE.Mesh(new THREE.BoxGeometry(17.6, 0.36, 14.2), roofMaterial(C.bank));
     strip.position.y = 10.6;
     g.add(strip);
 
@@ -902,7 +816,7 @@ function buildVaults(scene: THREE.Scene): void {
 
     const strip = new THREE.Mesh(
       new THREE.BoxGeometry(14.3, 0.34, 14.3),
-      new THREE.MeshBasicMaterial({ color: C.substation }),
+      roofMaterial(C.substation),
     );
     strip.position.y = 5.7;
     g.add(strip);
@@ -925,6 +839,9 @@ function buildVaults(scene: THREE.Scene): void {
     body.receiveShadow = true;
     g.add(body);
 
+    const roof = new THREE.Mesh(new THREE.BoxGeometry(13, 0.24, 13), roofMaterial(C.stash));
+    roof.position.y = 6.12;
+    g.add(roof);
     addDoorway(g, 6.5, 3.4, 3.8, C.stash);
 
     // Half-raised shutter slats hanging in the doorway
@@ -1010,7 +927,10 @@ function buildDepotKiosk(scene: THREE.Scene, x: number, z: number, rotY: number)
 
   // Cantilevered canopy over the standing spot (no ground posts — braces
   // hang from the machine top, so nothing solid sits in walkable space)
-  const canopy = new THREE.Mesh(new THREE.BoxGeometry(11, 0.34, 6.4), bodyMat(C.wallDark));
+  const canopy = new THREE.Mesh(
+    new THREE.BoxGeometry(11, 0.34, 6.4),
+    (canopyMaterial ??= roofMaterial(C.depot)),
+  );
   canopy.position.set(0, 5.6, 1.6);
   canopy.castShadow = false;
   g.add(canopy);
@@ -1032,8 +952,9 @@ function buildDepotKiosk(scene: THREE.Scene, x: number, z: number, rotY: number)
     new THREE.PlaneGeometry(8, 4),
     new THREE.MeshBasicMaterial({
       color: C.depot,
+      map: (doorwayLight ??= entranceSpill()),
       transparent: true,
-      opacity: 0.1,
+      opacity: 0.22,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     }),
@@ -1058,14 +979,13 @@ function buildDepotsAndContainers(scene: THREE.Scene): void {
   buildDepotKiosk(scene, 60, 20, -Math.PI / 2); // east wall, faces -x
   buildDepotKiosk(scene, -60, -20, Math.PI / 2); // west wall, faces +x
 
+  if (level === LEVEL_DATA_CORE) return;
+  const hatch = new THREE.MeshLambertMaterial({ map: caseTexture() });
   for (const obs of level.obstacles) {
     if (obs.id.startsWith('container_')) {
       const g = new THREE.Group();
       g.position.set(obs.x, 0, obs.z);
-      const body = new THREE.Mesh(
-        new THREE.BoxGeometry(obs.width, 3.2, obs.depth),
-        new THREE.MeshStandardMaterial({ color: 0x27435a, roughness: 0.6, metalness: 0.5 }),
-      );
+      const body = new THREE.Mesh(new THREE.BoxGeometry(obs.width, 3.2, obs.depth), hatch);
       body.position.y = 1.6;
       body.castShadow = false;
       body.receiveShadow = true;
@@ -1078,16 +998,6 @@ function buildDepotsAndContainers(scene: THREE.Scene): void {
       g.add(stripe);
       scene.add(g);
       obstacleMeshes.push(g);
-    } else if (obs.id === 'statue_base') {
-      // Octagonal reactor pad under THE CORE
-      const pad = new THREE.Mesh(
-        new THREE.CylinderGeometry(6.4, 7, 1.1, 8),
-        new THREE.MeshStandardMaterial({ color: C.metal, roughness: 0.5, metalness: 0.6 }),
-      );
-      pad.position.set(obs.x, 0.55, obs.z);
-      pad.receiveShadow = true;
-      scene.add(pad);
-      obstacleMeshes.push(pad);
     }
   }
 }
@@ -1178,7 +1088,7 @@ function buildVoidSurround(scene: THREE.Scene, level: LevelConfig): void {
     glow.visible = on;
   };
   applySkylineQuality();
-  onSettingsChange(applySkylineQuality);
+  qualityListeners.push(onSettingsChange(applySkylineQuality));
 }
 
 /**
@@ -1259,37 +1169,55 @@ function addArenaLighting(scene: THREE.Scene): void {
 
   for (const light of arenaLights) scene.add(light);
   applyLightQuality();
-  onSettingsChange(applyLightQuality);
+  qualityListeners.push(onSettingsChange(applyLightQuality));
 }
 
 /**
  * Clean up level resources
  */
 export function disposeLevel(scene: THREE.Scene): void {
+  for (const unsubscribe of qualityListeners) unsubscribe();
+  qualityListeners.length = 0;
+  for (const light of arenaLights) scene.remove(light);
+  gateMats.length = gateHeat.length = 0;
+  gatesSealed = false;
+  doorwayLight = canopyMaterial = undefined;
+  arenaLights.length = 0;
+  if (rail) {
+    rail.idle.dispose();
+    rail.warning.dispose();
+    rail.material.map = null;
+    rail = undefined;
+  }
   if (groundMesh) {
     scene.remove(groundMesh);
     groundMesh.geometry.dispose();
+    if (groundMesh.material instanceof THREE.MeshLambertMaterial)
+      groundMesh.material.map?.dispose();
     if (groundMesh.material instanceof THREE.Material) {
       groundMesh.material.dispose();
     }
     groundMesh = null;
   }
 
+  // Some kiosk and container materials share a canvas. Release each map
+  // once, without invalidating the generic asset cache for the next load.
+  const materials = new Set<THREE.Material>();
+  const maps = new Set<THREE.CanvasTexture>();
   for (const obj of obstacleMeshes) {
     scene.remove(obj);
     obj.traverse((child) => {
-      if (child instanceof THREE.Mesh) {
-        if (child.geometry) child.geometry.dispose();
-        if (child.material) {
-          if (Array.isArray(child.material)) {
-            child.material.forEach((m) => m.dispose());
-          } else {
-            child.material.dispose();
-          }
-        }
-      }
+      if (!(child instanceof THREE.Mesh)) return;
+      child.geometry.dispose();
+      if (Array.isArray(child.material)) child.material.forEach((m) => materials.add(m));
+      else materials.add(child.material);
     });
   }
+  for (const material of materials) {
+    if ('map' in material && material.map instanceof THREE.CanvasTexture) maps.add(material.map);
+    material.dispose();
+  }
+  for (const map of maps) map.dispose();
   obstacleMeshes.length = 0;
 
   if (wallMaterial) {

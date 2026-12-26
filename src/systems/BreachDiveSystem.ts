@@ -1,3 +1,5 @@
+import { DEBUG, dlog } from '../core/debug';
+import { flushDeferredLevelUps } from './UpgradeSystem';
 // --- BREACH DIVE SYSTEM ---
 // Owns the dive sub-scene that swaps in for the arena once a breach is WON.
 // While `uiState.dive` is set, main.ts hands this system the whole frame: the
@@ -18,8 +20,11 @@
 
 import * as THREE from 'three';
 import { uiState } from '../core/UIState.svelte.ts';
-import { dlog } from '../core/debug';
-import { buildDiveSceneFor, disposeDiveScene, tickDiveScene, THEME } from '../core/DiveScenes';
+
+import { buildDiveSceneFor, disposeDiveScene, type DiveScene, THEME } from '../core/DiveScenes';
+import { getCameraZoom } from '../core/SettingsManager';
+import { getQualityProfile } from '../core/quality';
+import { arenaCameraHeight } from './CameraSystem';
 import {
   completeBreachWin,
   completeBreachFail,
@@ -32,7 +37,8 @@ import { haptics } from '../core/haptics';
 import { world, type Entity } from '../core/world';
 import { partySpawnMultiplier } from '../core/difficulty';
 import { getCurrentLevel } from '../core/LevelData';
-import { spawnEnemy, EnemyType } from '../core/factories';
+import { spawnEnemy } from '../core/factories';
+import { EnemyType } from '../core/enemyTypes';
 import { clearDamageNumbers } from './DamageNumberSystem';
 import {
   playShoot,
@@ -81,10 +87,10 @@ import {
   type IceRenderer,
 } from './dive/DiveICE';
 
-// Minimal structural type for the raw renderer. Both the WebGL and WebGPU
-// renderers expose these two calls; the dive needs nothing else.
+// The debug simulation uses a no-op renderer without GPU counters.
 type DiveRenderer = {
   render: (scene: THREE.Scene, camera: THREE.Camera) => void;
+  info?: { reset: () => void };
   setRenderTarget?: (target: unknown | null) => void;
 };
 
@@ -133,26 +139,17 @@ const AMBUSH_BASE = 8;
 const AMBUSH_TRACE_DIV = 6;
 const AMBUSH_TIME_DIV = 5;
 
-// Camera. Matches the arena rig's 35° FOV framing so the dive doesn't read as
-// a different game; the mobile rig pulls back the same way CameraSystem does.
-const CAM_HEIGHT = 44;
-const CAM_DISTANCE = 13;
-const CAM_HEIGHT_MOBILE = 60;
-const CAM_DISTANCE_MOBILE = 20;
-
 // ---------------------------------------------------------------------------
 // Module state
 // ---------------------------------------------------------------------------
 
 let diveScene: THREE.Scene | null = null;
-let diveMeshes: THREE.Object3D[] = [];
+let art: DiveScene | null = null;
 let diveNode: BreachNode | null = null;
 let diveOverclock = false;
 let diveSecurity = 0;
 let diveElapsed = 0;
 let arenaSceneRef: THREE.Scene | null = null;
-/** Camera the dive is currently driving — needed to restore its FOV on exit. */
-let cameraRef: THREE.Camera | null = null;
 let keysBound = false;
 
 let verb: DiveVerb | null = null;
@@ -222,13 +219,6 @@ let projectileMat: THREE.MeshBasicMaterial | null = null;
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function isMobileRig(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    (window.innerWidth < 768 || 'ontouchstart' in window || navigator.maxTouchPoints > 0)
-  );
-}
 
 function clampToArena(v: number, half: number): number {
   const lim = half - 2;
@@ -410,11 +400,11 @@ function movePlayer(dt: number): { entity: Entity; pos: THREE.Vector3 } | null {
   const dx = entity.input.x ?? 0;
   const dy = entity.input.y ?? 0;
   const len = Math.hypot(dx, dy);
-  // moveSpeed is a multiplier (1.0 = base); clamp so neither a stacked speed
-  // build nor a Hardlight Shell turns the dive into a different game.
+  // Cap speed bonuses without discarding fine movement on an analog stick.
   const speed = DIVE_PLAYER_SPEED * Math.min(1.35, Math.max(0.8, entity.stats?.moveSpeed ?? 1));
   if (len > 0.001) {
-    diveVel.set((dx / len) * speed, 0, (dy / len) * speed);
+    const scale = speed / Math.max(1, len);
+    diveVel.set(dx * scale, 0, dy * scale);
   } else {
     diveVel.set(0, 0, 0);
   }
@@ -504,6 +494,7 @@ function tickFiring(dt: number, player: Entity | null, px: number, pz: number): 
     });
   }
   const mesh = new THREE.Mesh(projectileGeo, projectileMat);
+  mesh.renderOrder = 11;
   mesh.position.set(px, 0.6, pz);
   diveScene.add(mesh);
 
@@ -575,102 +566,58 @@ function tickProjectiles(dt: number): void {
 function clearProjectiles(): void {
   if (diveScene) for (const p of projectiles) diveScene.remove(p.mesh);
   projectiles = [];
+  projectileGeo?.dispose();
+  projectileMat?.dispose();
+  projectileGeo = null;
+  projectileMat = null;
 }
 
 // ---------------------------------------------------------------------------
 // Camera + radar
 // ---------------------------------------------------------------------------
 
-/**
- * World-units of arena that must be visible ACROSS the screen, always.
- *
- * The camera's FOV is *vertical*, so the horizontal view collapses on a
- * portrait phone: at the shared 35° a 1440x900 desktop frames 46 units — the
- * whole 44-unit arena — while a 390x844 phone frames just 18. ICE spawn on a
- * ring 30-42 units across, so on a phone essentially the entire horde sat
- * outside the frame and the dive read as empty. They were spawning, steering
- * and rendering correctly the whole time; they were simply off-camera.
- */
-const DIVE_VIEW_WIDTH = 34;
-const DIVE_FOV_MIN = 35;
-const DIVE_FOV_MAX = 60;
-/** Set while a dive owns the camera, so the arena's FOV can be handed back. */
-let savedFov: number | null = null;
-
-/**
- * Fog is authored in world units, but THREE.Fog measures from the CAMERA — and
- * the dive camera sits ~46 units from the player on desktop and ~63 on mobile.
- * Against an authored 26-62 range that meant the arena was already deep into
- * the fog before the player's own feet:
- *
- *   desktop  camDist 45.9  fog 26-62  ->  55% fogged at the player, 84% at the far rim
- *   mobile   camDist 63.2  fog 26-62  -> 100% fogged everywhere
- *
- * Scaling the authored range by the rig distance fixed mobile but left desktop
- * exactly as murky as it was authored — the far half of several scenes (the
- * stash den worst of all) washed out to flat background colour and the
- * containment rim, the landmarks and the ICE beyond mid-field all vanished.
- *
- * The range is now DERIVED from the rig instead: fog begins at the player's own
- * depth (so nothing you are standing next to is ever hazed) and reaches full
- * density several arena-radii past the far rim. The authored numbers survive
- * only as a per-theme density ratio, so the stash den still reads smokier than
- * the bank without swallowing the room.
- */
-/** Fog starts this fraction of the way to the player's own camera depth. */
-const FOG_NEAR_K = 0.98;
-/** ...and reaches full density this many arena radii beyond that. */
-const FOG_SPAN_RADII = 3.2;
-/** Authored span treated as "density 1.0" (the depot/bank profile). */
-const FOG_REF_SPAN = 36;
-let baseFogNear = 0;
-let baseFogFar = 0;
-
-function applyRigFog(dist: number): void {
-  const fog = diveScene?.fog as THREE.Fog | null | undefined;
-  if (!fog || !baseFogFar) return;
-  // The authored span carries the theme's relative haziness: a shorter span
-  // (the stash den's 18-48) scales the derived span down, which reads thicker.
-  const spanScale = Math.max(0.5, (baseFogFar - baseFogNear) / FOG_REF_SPAN);
-  const near = dist * FOG_NEAR_K;
-  fog.near = near;
-  fog.far = near + DIVE_ARENA_R * FOG_SPAN_RADII * spanScale;
-}
-
+/** Match arena zoom and pitch. Nudge the camera inward at the perimeter:
+ * the next stretch of walkable ground matters more than empty space beyond
+ * the wall. The vertical bias is smaller to keep clear of both HUD bands. */
 function setDiveCamera(camera: THREE.Camera, px: number, pz: number): void {
-  const mobile = isMobileRig();
-  const height = mobile ? CAM_HEIGHT_MOBILE : CAM_HEIGHT;
-  const offset = mobile ? CAM_DISTANCE_MOBILE : CAM_DISTANCE;
-  camera.position.set(px, height, pz + offset);
-  camera.lookAt(px, 0, pz);
-
-  const cam = camera as THREE.PerspectiveCamera;
-  if (!cam.isPerspectiveCamera) return;
-  if (savedFov === null) savedFov = cam.fov;
-
-  /* Widen the vertical FOV until DIVE_VIEW_WIDTH fits horizontally, rather
-     than pulling the camera back: at this aspect the retreat needed is ~140
-     units, which shrinks the player to a speck. Clamped at both ends — the
-     lower bound means a landscape/desktop framing is left exactly as it was. */
-  const dist = Math.hypot(height, offset);
-  applyRigFog(dist);
-  const hHalf = Math.atan(DIVE_VIEW_WIDTH / 2 / dist);
-  const vHalf = Math.atan(Math.tan(hHalf) / (cam.aspect || 1));
-  const fov = Math.min(DIVE_FOV_MAX, Math.max(DIVE_FOV_MIN, (vHalf * 360) / Math.PI));
-  if (Math.abs(cam.fov - fov) > 0.01) {
-    cam.fov = fov;
-    cam.updateProjectionMatrix();
-  }
+  const width = window.innerWidth,
+    height = Math.max(1, window.innerHeight);
+  const y = arenaCameraHeight(width, height) / getCameraZoom();
+  const x = px * (1 - Math.min(0.33, (y * 0.13 * width) / height / DIVE_ARENA_R));
+  const z = pz * (1 - Math.min(0.16, (y * 0.063) / DIVE_ARENA_R));
+  camera.position.set(x, y, z + y * 0.35);
+  camera.lookAt(x, 0, z);
 }
 
-/** Hand the arena its camera back — the dive borrows and widens the FOV. */
-function restoreCameraFov(camera: THREE.Camera | null): void {
-  const cam = camera as THREE.PerspectiveCamera | null;
-  if (cam?.isPerspectiveCamera && savedFov !== null) {
-    cam.fov = savedFov;
-    cam.updateProjectionMatrix();
+/** Point toward the best actionable destination. Once in the pad, let the
+ * channel meter take over. Completed towers and spent drops are not targets. */
+function guidePilot(px: number, pz: number): void {
+  if (!art) return;
+  const { pilot, arrow } = art;
+  pilot.position.set(px, 0.1, pz);
+  let target: DiveMarker | null = null;
+  let best = Infinity;
+  for (const m of markers) {
+    if (m.collected || m.hidden || m.popTimer > 0 || m.state === 'done') continue;
+    const priority = m.shape === 'exit' ? -2 : m.state === 'active' ? -1 : 0;
+    const rank = priority * (RADAR_RANGE * RADAR_RANGE + 1) + (m.x - px) ** 2 + (m.z - pz) ** 2;
+    if (rank < best) {
+      best = rank;
+      target = m;
+    }
   }
-  savedFov = null;
+  arrow.visible = false;
+  if (!target) return;
+  const dx = target.x - px,
+    dz = target.z - pz;
+  const distance = Math.hypot(dx, dz);
+  if (distance < target.radius + 1.7) return;
+  arrow.visible = true;
+  arrow.position.set(px + (dx * 2.13) / distance, 0.52, pz + (dz * 2.13) / distance);
+  arrow.rotation.y = Math.atan2(dx, dz);
+  arrow.material.color.setHex(
+    target.shape === 'exit' ? 0x53ffc8 : target.state === 'active' ? 0xffffff : 0xffda70,
+  );
 }
 
 /**
@@ -695,17 +642,16 @@ function updateRadar(px: number, pz: number): void {
     blips.push(dx * k * 2, dz * k * 2, kind);
   };
 
-  if (verb) {
-    for (const m of verb.markers) {
-      if (m.collected || m.hidden || m.popTimer > 0) continue;
-      push(m.x, m.z, m.shape === 'exit' ? 2 : m.state === 'active' ? 1 : 0);
-    }
-  }
   let iceShown = 0;
   for (const ice of iceList) {
     if (ice.deathTimer > 0 || !ice.entity.position || iceShown >= 22) continue;
     push(ice.entity.position.x, ice.entity.position.z, 3);
     iceShown++;
+  }
+  // Draw objectives over enemies so a guarded target never disappears.
+  for (const m of markers) {
+    if (m.collected || m.hidden || m.popTimer > 0 || m.state === 'done') continue;
+    push(m.x, m.z, m.shape === 'exit' ? 2 : m.state === 'active' ? 1 : 0);
   }
   dive.radar = blips;
 }
@@ -714,7 +660,11 @@ function updateRadar(px: number, pz: number): void {
 // Fail ambush
 // ---------------------------------------------------------------------------
 
-function computeAmbushSize(): number {
+function computeAmbushSize(
+  traceValue: number,
+  diveElapsed: number,
+  diveOverclock: boolean,
+): number {
   let count =
     AMBUSH_BASE +
     Math.floor(traceValue / AMBUSH_TRACE_DIV) +
@@ -726,10 +676,14 @@ function computeAmbushSize(): number {
 }
 
 /** Spawn the exit ambush ring around the node's door. */
-function spawnAmbush(scene: THREE.Scene): void {
-  const node = diveNode;
-  if (!node) return;
-  const count = computeAmbushSize();
+export function spawnAmbush(
+  scene: THREE.Scene,
+  node: BreachNode,
+  traceValue: number,
+  elapsed: number,
+  overclock: boolean,
+): void {
+  const count = computeAmbushSize(traceValue, elapsed, overclock);
   const level = getCurrentLevel();
   const halfW = level.mapWidth / 2;
   const halfH = level.mapHeight / 2;
@@ -764,9 +718,8 @@ export function enterDive(
   if (uiState.dive) return;
 
   arenaSceneRef = arenaScene;
-  const built = buildDiveSceneFor(node.kind);
-  diveScene = built.scene;
-  diveMeshes = built.meshes;
+  art = buildDiveSceneFor(node.kind, getQualityProfile().tier === 'low');
+  diveScene = art.scene;
   diveNode = node;
   diveOverclock = overclock;
   diveSecurity = security;
@@ -796,13 +749,7 @@ export function enterDive(
   hordeCap = Math.min(MAX_DIVE_ICE, Math.round(cfg.cap * (1 + 0.08 * security)));
   hordeBudget = Math.round(hordeCap * 1.5 + cfg.initial);
   hazards = createHazards();
-  // Snapshot the authored fog range before any rig scaling is applied.
-  {
-    const fog = diveScene.fog as THREE.Fog | null;
-    baseFogNear = fog?.near ?? 0;
-    baseFogFar = fog?.far ?? 0;
-  }
-  iceRenderer = createIceRenderer(diveScene, node.kind);
+  iceRenderer = createIceRenderer(diveScene);
 
   // Reparent the local player's mesh group into the dive scene and stash its
   // arena-space position — that stash is the terminal they jacked in from, and
@@ -897,7 +844,6 @@ export function BreachDiveSystem(
   // Normally captured in enterDive; re-assert it in case the dive was opened
   // by a debug hook with no scene to hand.
   if (!arenaSceneRef) arenaSceneRef = scene;
-  cameraRef = camera;
   diveElapsed += dt;
   const time = diveElapsed;
 
@@ -955,9 +901,6 @@ export function BreachDiveSystem(
     playerZ = pz;
   }
 
-  // --- scene dressing ---
-  tickDiveScene(diveMeshes, dt, time);
-
   // --- verb ---
   let outcome: 'win' | 'fail' | null = null;
   if (verb) {
@@ -999,12 +942,12 @@ export function BreachDiveSystem(
 
   // --- camera ---
   setDiveCamera(camera, px, pz);
+  guidePilot(px, pz);
 
   // --- render ---
-  // The arena's bloom pipeline leaves an offscreen render target bound after
-  // its last frame. On WebGPU that target is not the screen, so a raw
-  // renderer.render() would draw the dive into it and the canvas would keep
-  // showing the frozen last arena frame. Force the screen target first.
+  // Direct render bypasses the arena compositor. Reset its cumulative stats
+  // and restore the screen target, exactly as an arena frame does.
+  renderer.info?.reset();
   renderer.setRenderTarget?.(null);
   renderer.render(diveScene, camera);
 
@@ -1068,21 +1011,20 @@ export function exitDive(outcome: 'win' | 'fail' | 'abort'): void {
     return;
   }
 
+  const result: DiveOutcome = {
+    overclock: diveOverclock,
+    security: diveSecurity,
+    trace: traceValue,
+    traceMax: TRACE_MAX,
+    elapsed: diveElapsed,
+    verb: node.kind,
+    bonus: verb?.bonus ?? 0,
+  };
   if (outcome === 'win') {
     playLevelUp();
     haptics.reward();
-    completeBreachWin(node, {
-      overclock: diveOverclock,
-      security: diveSecurity,
-      trace: traceValue,
-      traceMax: TRACE_MAX,
-      elapsed: diveElapsed,
-      verb: node.kind as DiveOutcome['verb'],
-      bonus: verb?.bonus ?? 0,
-    });
-  } else {
-    completeBreachFail(node);
-  }
+    completeBreachWin(node, result);
+  } else completeBreachFail(node, result);
 
   uiState.diveTransition = 'exit';
   setTimeout(() => {
@@ -1091,9 +1033,8 @@ export function exitDive(outcome: 'win' | 'fail' | 'abort'): void {
 
   teardownDiveScene();
 
-  if (outcome !== 'win' && arenaSceneRef) spawnAmbush(arenaSceneRef);
-
   uiState.dive = null;
+  flushDeferredLevelUps();
   arenaSceneRef = null;
   exiting = false;
 }
@@ -1112,10 +1053,6 @@ export function resetBreachDiveSystem(): void {
 }
 
 function teardownDiveScene(): void {
-  // The dive widens the shared camera's FOV to keep the horde on screen in
-  // portrait; hand the arena back the framing it started with.
-  restoreCameraFov(cameraRef);
-  cameraRef = null;
   if (diveScene) {
     // Constructs are dive-local illusions — remove them from the world BEFORE
     // the scene goes so they can't bleed back into the arena (where
@@ -1150,21 +1087,14 @@ function teardownDiveScene(): void {
         player.position.copy(stashedPlayerPosition);
       }
       player.transform.position.copy(player.position);
-      // Re-sync the rigid body; PhysicsSystem owns it from the next arena tick.
-      player.rigidBody?.setTranslation(
-        { x: player.position.x, y: 0.5, z: player.position.z },
-        true,
-      );
     }
   }
   playerTransformParent = null;
   stashedPlayerPosition = null;
 
-  if (diveScene) {
-    disposeDiveScene(diveScene, diveMeshes);
-    diveScene = null;
-    diveMeshes = [];
-  }
+  if (art) disposeDiveScene(art);
+  art = null;
+  diveScene = null;
 
   diveNode = null;
   diveOverclock = false;
@@ -1181,7 +1111,7 @@ function teardownDiveScene(): void {
 }
 
 // Debug hook
-if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debug')) {
+if (DEBUG) {
   const params = new URLSearchParams(window.location.search);
   (window as unknown as { __dive: object }).__dive = {
     enterDive,

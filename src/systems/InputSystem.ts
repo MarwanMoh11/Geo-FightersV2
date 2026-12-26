@@ -1,164 +1,141 @@
+import { pingSquad } from './SquadPing';
+import { steerRescue } from './rescueDrift';
 import { world } from '../core/world';
-import { uiState } from '../core/UIState.svelte.ts';
+import { uiState } from '../core/UIState.svelte';
 import { playOverloadTrigger } from '../core/audio';
+import { emitParty, inCurrentRun } from '../core/net/party';
+import { activateOverload } from './CombatPlayers';
 
-// Ultimate duration per character (seconds). GHOST's phase-walk is short and
-// total — anything longer would trivialize the horde.
-const OVERLOAD_DURATION: Record<string, number> = {
-  ghost: 4.0,
-};
-const DEFAULT_OVERLOAD_DURATION = 7.0;
+export function controlsEnabled() {
+  return (
+    uiState.gameState === 'PLAYING' &&
+    !uiState.showSettings &&
+    !uiState.showHowTo &&
+    !uiState.showGrimoire &&
+    !uiState.showRecords &&
+    !uiState.showUpgrade &&
+    !uiState.showChestCeremony &&
+    !uiState.showProtocolChoice &&
+    !uiState.showSecondChance &&
+    !uiState.showVictoryChoice &&
+    !uiState.showOnboarding &&
+    !uiState.exploitTutorial &&
+    !uiState.networkRecovery &&
+    !uiState.breach
+  );
+}
 
-/**
- * Activate the overload ultimate if the charge bar is full and the game is playing.
- */
 export function triggerOverload() {
-  if (uiState.overloadCharge >= 100 && !uiState.overloadActive && uiState.gameState === 'PLAYING') {
-    uiState.overloadActive = true;
-    uiState.overloadTimer =
-      OVERLOAD_DURATION[uiState.selectedCharacter] ?? DEFAULT_OVERLOAD_DURATION;
-    uiState.overloadCharge = 0;
-    playOverloadTrigger();
+  if (!controlsEnabled() || uiState.dive || uiState.overloadCharge < 100 || uiState.overloadActive)
+    return;
+  const p = world.with('isLocalPlayer').first;
+  if (!p || !p.health || p.health.current <= 0) return;
+  if (uiState.isMultiplayer && !uiState.isHost) {
+    const now = performance.now();
+    if (!inCurrentRun() || (p.ultimateRequestUntil ?? 0) > now) return;
+    // The next input packet can arrive directly over RTC before the reliable
+    // command reaches the host. Reset on acknowledgement or allow a retry.
+    p.ultimateRequestUntil = now + 450;
+    emitParty('client-request', { reqType: 'overload', data: {} });
+  } else if (!activateOverload(p)) return;
+  playOverloadTrigger();
+}
+
+// The touch stick and the controller own separate axes. Releasing either
+// source cannot erase the other, including during a private breach dive.
+export const padMotion = { x: 0, y: 0 };
+export const inputState = { x: 0, y: 0, isShooting: false };
+const held = new Set<string>();
+const movement = new Set([
+  'KeyW',
+  'KeyS',
+  'KeyA',
+  'KeyD',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+]);
+export function resetVirtualJoystick() {
+  inputState.x = inputState.y = 0;
+  inputState.isShooting = false;
+}
+export function resetInput() {
+  held.clear();
+  uiState.rescueTarget = null;
+  padMotion.x = padMotion.y = 0;
+  resetVirtualJoystick();
+  const p = world.with('isLocalPlayer').first;
+  if (p?.input) {
+    p.input.x = p.input.y = 0;
+    p.input.isShooting = false;
   }
 }
 
-// --- STATE ---
-export const inputState = {
-  x: 0,
-  y: 0,
-  isShooting: false,
-};
-
-// --- KEYBOARD SETUP ---
-const keys = { w: 0, a: 0, s: 0, d: 0, space: false };
-
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   window.addEventListener('keydown', (e) => {
-    switch (e.code) {
-      case 'KeyW':
-        keys.w = 1;
-        break;
-      case 'KeyS':
-        keys.s = 1;
-        break;
-      case 'KeyA':
-        keys.a = 1;
-        break;
-      case 'KeyD':
-        keys.d = 1;
-        break;
-      case 'Space':
-        keys.space = true;
-        if (uiState.gameState === 'PLAYING' && !uiState.isPaused && !uiState.showUpgrade) {
-          triggerOverload();
-        }
-        break;
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || !controlsEnabled()) return;
+    if (
+      e.target instanceof HTMLElement &&
+      e.target.closest('input,select,textarea,[contenteditable=true]')
+    )
+      return;
+    if (movement.has(e.code)) {
+      e.preventDefault();
+      held.add(e.code);
+    } else if (e.code === 'KeyG' && !uiState.dive && uiState.isMultiplayer) {
+      e.preventDefault();
+      if (!e.repeat) pingSquad();
+    } else if (e.code === 'Space' && !uiState.dive) {
+      if (e.target instanceof HTMLElement && e.target.closest('button,a,[role=button]')) return;
+      e.preventDefault();
+      if (!e.repeat) triggerOverload();
+      held.add(e.code);
     }
   });
-
-  window.addEventListener('keyup', (e) => {
-    switch (e.code) {
-      case 'KeyW':
-        keys.w = 0;
-        break;
-      case 'KeyS':
-        keys.s = 0;
-        break;
-      case 'KeyA':
-        keys.a = 0;
-        break;
-      case 'KeyD':
-        keys.d = 0;
-        break;
-      case 'Space':
-        keys.space = false;
-        break;
-    }
-  });
+  window.addEventListener('keyup', (e) => held.delete(e.code));
+  window.addEventListener('blur', resetInput);
+  document.addEventListener('visibilitychange', resetInput);
 }
 
-// --- VIRTUAL JOYSTICK API ---
-// A planted thumb never holds perfectly still — the touch point trembles a few
-// pixels every frame, so the raw normalized vector wobbles continuously. On
-// desktop the keyboard yields clean unit vectors and this can't happen; on
-// mobile that tremor drives a constantly-jittering velocity → the player drifts
-// and vibrates and the followed camera shakes with it. A small radial deadzone
-// discards sub-threshold throw, then rescales what's left so the full analog
-// range (and precise slow movement) is preserved above the deadzone. Unlike
-// low-passing the input, a deadzone adds no latency.
 const STICK_DEADZONE = 0.12;
-/**
- * Update the virtual joystick position from a mobile touch input, applying a
- * radial deadzone to prevent jitter drift.
- *
- * @param {number} x - horizontal axis value (-1 to 1)
- * @param {number} y - vertical axis value (-1 to 1)
- * @param {boolean} isShooting - whether the fire button is held
- */
 export function updateVirtualJoystick(x: number, y: number, isShooting = false) {
-  const mag = Math.sqrt(x * x + y * y);
-  if (mag <= STICK_DEADZONE) {
-    inputState.x = 0;
-    inputState.y = 0;
-  } else {
-    // Remap [deadzone, 1] → [0, 1] along the same direction so there's no speed
-    // step at the deadzone edge and full-throw still reads as full speed.
-    const rescaled = Math.min(1, (mag - STICK_DEADZONE) / (1 - STICK_DEADZONE)) / mag;
-    inputState.x = x * rescaled;
-    inputState.y = y * rescaled;
+  const mag = Math.hypot(x, y);
+  if (mag <= STICK_DEADZONE || !Number.isFinite(mag)) resetVirtualJoystick();
+  else {
+    const scale = Math.min(1, (mag - STICK_DEADZONE) / (1 - STICK_DEADZONE)) / mag;
+    inputState.x = x * scale;
+    inputState.y = y * scale;
   }
   inputState.isShooting = isShooting;
 }
 
-/**
- * Reset the virtual joystick to center with no shooting input.
- */
-export function resetVirtualJoystick() {
-  inputState.x = 0;
-  inputState.y = 0;
-  inputState.isShooting = false;
+function down(key: string, arrow: string) {
+  return Number(held.has(key) || held.has(arrow));
 }
-
-// --- MAIN SYSTEM LOOP ---
-/**
- * Per-frame input tick: read keyboard and virtual joystick state and write
- * the normalized movement vector into each local player's input component.
- */
 export function InputSystem() {
-  const isLocalPausedOrUpgrading = uiState.gameState === 'PAUSED' || uiState.showUpgrade;
-
-  for (const entity of world.with('input', 'isLocalPlayer')) {
-    if (!entity.input) continue;
-
-    const isDead = entity.health && entity.health.current <= 0;
-
-    if (isLocalPausedOrUpgrading || isDead) {
-      entity.input.x = 0;
-      entity.input.y = 0;
-      entity.input.isShooting = false;
-      continue;
-    }
-
-    // Direct assignment from inputState (updated by keyboard or joystick)
-    // Priority: If virtual joystick is being moved (non-zero), use that.
-    // Otherwise use keyboard inputs.
-
-    let dx = keys.d - keys.a;
-    let dy = keys.s - keys.w;
-
-    if (inputState.x !== 0 || inputState.y !== 0) {
-      entity.input.x = inputState.x;
-      entity.input.y = inputState.y;
-    } else {
-      if (dx !== 0 || dy !== 0) {
-        const len = Math.sqrt(dx * dx + dy * dy);
-        dx /= len;
-        dy /= len;
-      }
-      entity.input.x = dx;
-      entity.input.y = dy;
-    }
-
-    entity.input.isShooting = keys.space || inputState.isShooting;
+  const p = world.with('input', 'isLocalPlayer').first;
+  if (!p?.input) return;
+  const isDown = (p.health?.current ?? 1) <= 0;
+  if (!controlsEnabled() || (isDown && !uiState.isMultiplayer)) {
+    resetInput();
+    return;
   }
+  if (inputState.x || inputState.y) {
+    p.input.x = inputState.x;
+    p.input.y = inputState.y;
+  } else {
+    const dx = down('KeyD', 'ArrowRight') - down('KeyA', 'ArrowLeft');
+    const dy = down('KeyS', 'ArrowDown') - down('KeyW', 'ArrowUp');
+    const norm = dx && dy ? Math.SQRT1_2 : 1;
+    p.input.x = dx || dy ? dx * norm : padMotion.x;
+    p.input.y = dx || dy ? dy * norm : padMotion.y;
+  }
+  if (uiState.rescueTarget !== null) {
+    // Assistance uses the normal input path, drift speed and wall checks.
+    // Read hardware first so the slightest intentional movement takes over.
+    if (!isDown || p.away || p.input.x || p.input.y) uiState.rescueTarget = null;
+    else uiState.rescueTarget = steerRescue(p, uiState.rescueTarget) || null;
+  }
+  p.input.isShooting = !isDown && (held.has('Space') || inputState.isShooting);
 }

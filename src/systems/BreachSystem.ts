@@ -1,3 +1,7 @@
+import { ownerOf, creditDamage, awardCredits } from './CombatPlayers';
+import { recalculateStats } from '../core/loadout';
+import { canLevelUp } from '../core/WeaponRegistry';
+import { DEBUG } from '../core/debug';
 // --- BREACH SYSTEM (Phase 1.96: JACK IN) ---
 // Every interactable building is an enterable node behind a glowing door.
 // One universal grammar teaches itself: glowing door = stand in it = JACK IN.
@@ -18,10 +22,11 @@
 
 import * as THREE from 'three';
 import * as BufferGeometryUtils from 'three/addons/utils/BufferGeometryUtils.js';
-import { world } from '../core/world';
-import { dlog } from '../core/debug';
+import { world, type Entity } from '../core/world';
+
 import { uiState, announce } from '../core/UIState.svelte.ts';
-import { spawnCredit, spawnEnemy, EnemyType } from '../core/factories';
+import { spawnEnemy } from '../core/factories';
+import { EnemyType } from '../core/enemyTypes';
 import { spawnChest } from './ChestSystem';
 import { handleEnemyDeath } from './CollisionSystem';
 import { playChestOpen, playLevelUp, playMenuBuy } from '../core/audio';
@@ -34,9 +39,9 @@ import {
   type ShrineKind,
 } from './ShrineSystem';
 import { upgradeRandomOwnedWeapon, flushDeferredLevelUps } from './UpgradeSystem';
-import { resetVirtualJoystick } from './InputSystem';
+import { resetVirtualJoystick, controlsEnabled } from './InputSystem';
 import type { Poi } from './WayfindingSystem';
-import { enterDive, ejectDive, resetBreachDiveSystem } from './BreachDiveSystem';
+import { enterDive, spawnAmbush, resetBreachDiveSystem } from './BreachDiveSystem';
 import {
   ROOTKIT_KINDS,
   qualifiesForRootkit,
@@ -95,6 +100,11 @@ export interface BreachNode extends NodeDef {
   claimedBy: string;
   /** Display name of the claimer, for the door prompt / HUD. */
   claimedName: string;
+  version?: number;
+  claimSecurity?: number;
+  claimOverclock?: boolean;
+  shield?: number;
+  pressure?: number;
 }
 
 const DOOR_RADIUS = 3.2;
@@ -248,7 +258,9 @@ function cssColor(hex: number): string {
 
 /** Security ramps with run time; the very first breach of a run is a gimme. */
 function computeSecurity(): number {
-  if (!firstBreachDone) return 0;
+  return firstBreachDone || world.with('isLocalPlayer').first?.hasBreached ? timedSecurity() : 0;
+}
+function timedSecurity() {
   const t = uiState.gameTime;
   return t < 150 ? 1 : t < 330 ? 2 : 3;
 }
@@ -418,13 +430,13 @@ function setNodeReadyLook(node: BreachNode, ready: boolean): void {
 export function getBreachPois(): Poi[] {
   const pois: Poi[] = [];
   for (const node of nodes) {
-    if (node.cooldown > 0) continue;
+    if (node.cooldown > 0 || node.claimedBy) continue;
     pois.push({
       x: node.doorX,
       z: node.doorZ,
-      icon: node.icon,
+      label: node.kind === 'depot' ? 'Depot' : 'Breach',
       color: cssColor(node.color),
-      maxDist: node.kind === 'depot' ? 90 : 999,
+      maxDist: node.kind === 'depot' ? 14 : 23,
     });
   }
   return pois;
@@ -447,243 +459,308 @@ export function isNodeBreached(id: string): boolean {
   return nodes.some((n) => n.id === id && n.opened);
 }
 
-// ---------------------------------------------------------------------------
-// CO-OP NODE ARBITRATION
-//
-// Breaching is available to every player, host or joiner. What must be
-// arbitrated is *node ownership*: two players cannot dive the same terminal,
-// and cooldown/opened state has to read the same on everyone's screen.
-//
-// So the host owns node state and nothing else. The dive itself is a local,
-// single-player sub-experience — it is never replicated, and its rewards are
-// applied by the diver locally (the same trust model chest ceremonies already
-// use: PvE co-op, no anti-cheat requirement).
-//
-// Flow: client asks (`breach-claim`) → host grants or denies → client plays →
-// client reports (`breach-resolve`) → host sets cooldown and tells everyone.
-// The host runs the identical path with the round trip skipped.
-// ---------------------------------------------------------------------------
-
-/** Wire-form node state. Small enough to ride the 1Hz reliable event channel. */
+// The terminal, its shield and all world drops belong to the host. The owner
+// plays the hack and dive locally, then receives the confirmed build reward.
 export interface NetNodeState {
   id: string;
   cd: number;
   op: boolean;
   by: string;
   bn: string;
+  v?: number;
+  oc?: boolean;
+  sec?: number;
+  hp?: number;
 }
 
-/** Local connection id, or '' in solo. */
-function selfId(): string {
+export interface BreachReport {
+  nodeId: string;
+  version: number;
+  outcome: 'win' | 'fail' | 'abort';
+  trace?: number;
+  bonus?: number;
+  elapsed?: number;
+}
+interface Receipt {
+  nodeId: string;
+  version: number;
+  key: boolean;
+  security: number;
+  overclock: boolean;
+  trace: number;
+  bonus: number;
+  fallback: boolean;
+}
+
+function selfId() {
   return netGetLocalId() ?? '';
 }
-
 let netGetLocalId: () => string | undefined = () => undefined;
 let netSendRequest: (reqType: string, data: unknown) => void = () => {};
 let netSendDirect: (targetId: string, eventType: string, data: unknown) => void = () => {};
 let netBroadcast: (eventType: string, data: unknown) => void = () => {};
-
-/**
- * Installed once by network.ts at module init. Keeps BreachSystem free of a
- * static import on the network layer (which imports BreachSystem itself).
- */
 export function bindBreachNet(hooks: {
   getLocalId: () => string | undefined;
   sendRequest: (reqType: string, data: unknown) => void;
   sendDirect: (targetId: string, eventType: string, data: unknown) => void;
   broadcast: (eventType: string, data: unknown) => void;
-}): void {
+}) {
   netGetLocalId = hooks.getLocalId;
   netSendRequest = hooks.sendRequest;
   netSendDirect = hooks.sendDirect;
   netBroadcast = hooks.broadcast;
 }
 
-/** HOST: serialise node state for replication. */
+function seat(id: string) {
+  for (const p of world.with('isPlayer')) if (p.connectionId === id) return p;
+}
+
 export function netCollectNodeStates(): NetNodeState[] {
   return nodes.map((n) => ({
     id: n.id,
-    cd: Math.round(n.cooldown * 10) / 10,
+    cd: Math.max(0, Math.round(n.cooldown * 10) / 10),
     op: n.opened,
     by: n.claimedBy,
     bn: n.claimedName,
+    v: n.version,
+    oc: n.claimOverclock || undefined,
+    sec: n.claimSecurity,
+    hp: n.shield,
   }));
 }
 
-/** CLIENT: adopt the host's node state. */
-export function netApplyNodeStates(list: NetNodeState[]): void {
+export function netApplyNodeStates(list: NetNodeState[]) {
   if (!Array.isArray(list)) return;
   for (const s of list) {
+    if (
+      !s ||
+      typeof s.id !== 'string' ||
+      typeof s.by !== 'string' ||
+      typeof s.bn !== 'string' ||
+      !Number.isFinite(s.cd) ||
+      s.cd < 0 ||
+      s.cd > 120 ||
+      !Number.isSafeInteger(s.v ?? 0)
+    )
+      continue;
     const node = nodes.find((n) => n.id === s.id);
-    if (!node) continue;
-    const wasReady = node.cooldown <= 0 && !node.claimedBy;
+    if (!node || (s.v ?? 0) < (node.version ?? 0)) continue;
+    const ready = node.cooldown <= 0 && !node.claimedBy;
+    const before = node.opened;
+    node.version = s.v ?? 0;
     node.cooldown = s.cd;
-    node.opened = s.op;
-    node.claimedBy = s.by || '';
-    node.claimedName = s.bn || '';
-    const isReady = node.cooldown <= 0 && !node.claimedBy;
-    if (wasReady !== isReady) setNodeReadyLook(node, isReady);
+    node.opened = s.op === true;
+    node.claimedBy = s.by;
+    node.claimedName = s.bn;
+    node.claimOverclock = s.oc === true;
+    node.claimSecurity = Number.isInteger(s.sec) ? s.sec : undefined;
+    node.shield = typeof s.hp === 'number' && Number.isFinite(s.hp) ? clamp01(s.hp) : undefined;
+    const active = uiState.breach?.nodeId ?? uiState.dive?.nodeId;
+    if (
+      !uiState.isHost &&
+      active === node.id &&
+      node.version > currentVersion &&
+      node.claimedBy !== selfId()
+    )
+      cancelBreach('TERMINAL DISCONNECTED');
+    const after = node.cooldown <= 0 && !node.claimedBy;
+    if (ready !== after || before !== node.opened) setNodeReadyLook(node, after);
   }
 }
 
-/** HOST: broadcast current node state to the party. */
-function pushNodeStates(): void {
-  if (!uiState.isMultiplayer || !uiState.isHost) return;
-  netBroadcast('breach-nodes', { nodes: netCollectNodeStates() });
+function pushNodeStates() {
+  if (uiState.isMultiplayer && uiState.isHost)
+    netBroadcast('breach-nodes', { nodes: netCollectNodeStates() });
 }
 
-/**
- * HOST: a player (possibly the host itself) wants node `nodeId`.
- * Returns true when the claim was granted.
- */
+function deny(id: string, reason: string) {
+  if (id === selfId()) netOnBreachDenied(reason);
+  else netSendDirect(id, 'breach-denied', { reason });
+  return false;
+}
+
+function release(node: BreachNode, cooldown: number) {
+  const p = ownerOf(node.claimedBy) ?? seat(node.claimedBy);
+  if (p) {
+    p.terminalId = undefined;
+    p.breachShield = undefined;
+    p.breachPhase = undefined;
+    p.isDiving = false;
+    p.invulnTimer = Math.max(p.invulnTimer ?? 0, 0.65);
+  }
+  node.version = (node.version ?? 0) + 1;
+  node.claimedBy = '';
+  node.claimedName = '';
+  node.claimOverclock = node.claimSecurity = node.shield = undefined;
+  node.cooldown = cooldown;
+  setNodeReadyLook(node, false);
+  pushNodeStates();
+}
+
 export function netHandleClaim(
   fromId: string,
   fromName: string,
   nodeId: string,
-  claimantFirstBreach = false,
-): boolean {
+  overclock = false,
+  key = false,
+) {
+  if (!uiState.isHost || !fromId) return false;
   const node = nodes.find((n) => n.id === nodeId);
-  if (!node) return false;
-  if (node.cooldown > 0) {
-    netSendDirect(fromId, 'breach-denied', { reason: 'COOLING DOWN' });
-    return false;
-  }
-  if (node.claimedBy && node.claimedBy !== fromId) {
-    netSendDirect(fromId, 'breach-denied', { reason: `${node.claimedName} IS INSIDE` });
-    return false;
-  }
+  const p = seat(fromId);
+  if (!node || !p || !p.health || p.health.current <= 0 || p.away)
+    return deny(fromId, 'NODE UNAVAILABLE');
+  if (node.cooldown > 0) return deny(fromId, 'COOLING DOWN');
+  if (node.claimedBy || nodes.some((n) => n.claimedBy === fromId))
+    return deny(fromId, 'TERMINAL IN USE');
+  // Account for a short movement update in flight while the reliable claim
+  // overtakes it. Never allow a remote pilot to open a terminal across the map.
+  if (Math.hypot(p.position.x - node.doorX, p.position.z - node.doorZ) > DOOR_RADIUS + 1.25)
+    return deny(fromId, 'MOVE CLOSER TO THE DOOR');
+  const keys = p.isLocalPlayer ? uiState.skeletonKeys : (p.keysHeld ?? 0);
+  if (key && keys < 1) return deny(fromId, 'NO SKELETON KEY');
 
+  node.version = (node.version ?? 0) + 1;
   node.claimedBy = fromId;
-  node.claimedName = fromName || 'PLAYER';
+  node.claimedName = fromName;
+  node.claimSecurity = p.hasBreached ? timedSecurity() : 0;
+  node.claimOverclock = overclock && !key;
+  p.hasBreached = true;
+  p.terminalId = node.id;
+  p.breachPhase = 'hack';
+  p.breachShield = node.shield = 1;
+  p.isDiving = true;
+  p.velocity.set(0, 0, 0);
+  p.invulnTimer = Math.max(0.35, p.invulnTimer ?? 0);
   setNodeReadyLook(node, false);
+  if (key) {
+    p.keysHeld = keys - 1;
+    if (p.isLocalPlayer) uiState.skeletonKeys = keys - 1;
+    payBreach(node, p, true, 1, 0);
+    release(node, winCooldown(node));
+    return true;
+  }
   pushNodeStates();
-  // The host grants itself synchronously in startBreach — only a remote
-  // claimant needs the reply packet.
-  if (fromId !== selfId()) {
-    // Security 0 is the newcomer grace (worth a 1.5x time budget in the
-    // mini-game). It keys off whether THAT player has breached before, not the
-    // host's own history — otherwise a joiner's very first breach silently
-    // arrived at full difficulty while a solo player's first is eased.
+  if (!p.isLocalPlayer)
     netSendDirect(fromId, 'breach-granted', {
       nodeId,
-      security: claimantFirstBreach ? 0 : computeSecurity(),
+      security: node.claimSecurity,
+      version: node.version,
     });
-  }
   return true;
 }
+function winCooldown(node: BreachNode) {
+  return node.kind === 'depot' ? COOLDOWN_WIN_DEPOT : COOLDOWN_WIN;
+}
 
-/**
- * HOST: a diver reported how their dive ended. Node state is the host's call;
- * the loot was already applied on the diver's own machine.
- */
-export function netHandleResolve(
-  fromId: string,
-  nodeId: string,
-  outcome: 'win' | 'fail' | 'abort',
-  kind?: string,
-): void {
-  const node = nodes.find((n) => n.id === nodeId);
-  if (!node) return;
-  // Only the claimer may resolve — a stale packet from a disconnected peer
-  // must not clear a node someone else is currently inside.
-  if (node.claimedBy && node.claimedBy !== fromId) return;
-
-  node.claimedBy = '';
-  node.claimedName = '';
-  if (outcome === 'win') {
-    node.cooldown = (kind ?? node.kind) === 'depot' ? COOLDOWN_WIN_DEPOT : COOLDOWN_WIN;
+export function netHandleResolve(fromId: string, report: BreachReport) {
+  if (!uiState.isHost || !fromId || !report || !['win', 'fail', 'abort'].includes(report.outcome))
+    return;
+  const node = nodes.find((n) => n.id === report.nodeId);
+  if (!node || node.claimedBy !== fromId || report.version !== node.version) return;
+  const p = seat(fromId);
+  if (!p || p.away || !p.health || p.health.current <= 0) {
+    release(node, COOLDOWN_ABORT);
+    return;
+  }
+  const fraction = (n: unknown, defaultValue: number) =>
+    typeof n === 'number' && Number.isFinite(n) ? clamp01(n) : defaultValue;
+  const trace = fraction(report.trace, 1);
+  if (report.outcome === 'win') {
+    payBreach(node, p, false, trace, fraction(report.bonus, 0));
     node.opened = true;
-  } else {
-    node.cooldown = outcome === 'fail' ? COOLDOWN_FAIL : COOLDOWN_ABORT;
+    release(node, winCooldown(node));
+    return;
   }
-  setNodeReadyLook(node, false);
-  pushNodeStates();
+  if (report.outcome === 'fail') {
+    if (typeof report.trace === 'number' && sceneRef)
+      spawnAmbush(
+        sceneRef,
+        node,
+        trace * 100,
+        Math.min(120, Math.max(0, Number(report.elapsed) || 0)),
+        node.claimOverclock === true,
+      );
+    else if ((node.claimSecurity ?? 0) >= 3 || node.claimOverclock) spawnTracer(node);
+  }
+  release(node, report.outcome === 'fail' ? COOLDOWN_FAIL : COOLDOWN_ABORT);
 }
 
-/** HOST: release every node a departing player was holding. */
-export function netReleaseNodesOf(connId: string): void {
-  let dirty = false;
-  for (const node of nodes) {
-    if (node.claimedBy === connId) {
-      node.claimedBy = '';
-      node.claimedName = '';
-      node.cooldown = Math.max(node.cooldown, COOLDOWN_ABORT);
-      setNodeReadyLook(node, false);
-      dirty = true;
-    }
-  }
-  if (dirty) pushNodeStates();
+export function netReleaseNodesOf(id: string) {
+  if (!id) return;
+  for (const node of nodes) if (node.claimedBy === id) release(node, COOLDOWN_ABORT);
 }
 
-/** CLIENT: the host granted our claim — open the mini-game now. */
-export function netOnBreachGranted(nodeId: string, security: number): void {
+let pendingClaimNodeId = '';
+let pendingClaimOverclock = false;
+let pendingSince = 0;
+let currentVersion = 0;
+const received = new Map<string, number>();
+
+export function netOnBreachGranted(nodeId: string, security: number, version: number) {
   const node = nodes.find((n) => n.id === nodeId);
-  if (!node || uiState.breach || uiState.dive) return;
+  if (!node || !Number.isSafeInteger(version) || version < (node.version ?? 0)) return;
+  if (
+    nodeId !== pendingClaimNodeId ||
+    !controlsEnabled() ||
+    uiState.dive ||
+    uiState.health.current <= 0
+  ) {
+    if (uiState.breach?.nodeId !== nodeId && !uiState.dive)
+      netSendRequest('breach-resolve', { nodeId, version, outcome: 'abort' });
+    pendingClaimNodeId = '';
+    return;
+  }
   pendingClaimNodeId = '';
+  currentVersion = version;
   openBreachUI(node, security, pendingClaimOverclock);
 }
 
-/** CLIENT: the host refused. */
-export function netOnBreachDenied(reason: string): void {
+export function netOnBreachDenied(reason: string) {
   pendingClaimNodeId = '';
   announce(reason || 'NODE UNAVAILABLE');
   haptics.hit();
 }
 
-/** Tell the host how our dive ended (no-op in solo / on the host itself). */
-function reportResolve(node: BreachNode, outcome: 'win' | 'fail' | 'abort'): void {
-  if (!uiState.isMultiplayer) return;
-  if (uiState.isHost) {
-    netHandleResolve(selfId(), node.id, outcome, node.kind);
-  } else {
-    netSendRequest('breach-resolve', { nodeId: node.id, outcome, kind: node.kind });
-  }
+function reportResolve(node: BreachNode, outcome: BreachReport['outcome'], dive?: DiveOutcome) {
+  const report: BreachReport = {
+    outcome,
+    nodeId: node.id,
+    version: currentVersion,
+    trace: dive ? dive.trace / Math.max(1, dive.traceMax) : undefined,
+    bonus: dive?.bonus,
+    elapsed: dive?.elapsed,
+  };
+  if (uiState.isHost) netHandleResolve(selfId(), report);
+  else netSendRequest('breach-resolve', report);
 }
 
-/** Node id we have asked the host for but not yet been granted. */
-let pendingClaimNodeId = '';
-let pendingClaimOverclock = false;
+function requestClaim(node: BreachNode, overclock: boolean, key: boolean) {
+  pendingClaimNodeId = node.id;
+  pendingClaimOverclock = overclock;
+  pendingSince = performance.now();
+  uiState.breachPrompt = null;
+  netSendRequest('breach-claim', { nodeId: node.id, overclock, key });
+  haptics.select();
+}
 
-// --- BREACH LIFECYCLE ---
-
-/** Open the mini-game for the prompted node (E key / prompt button). */
-/**
- * Open the breach mini-game for the nearest ready node.
- *
- * @param {boolean} overclock - true to use the overclock (enhanced) entry
- */
-export function startBreach(overclock: boolean): void {
+export function startBreach(overclock: boolean) {
   const prompt = uiState.breachPrompt;
-  if (!prompt || uiState.breach || uiState.dive) return;
-  // The world is frozen behind a modal — the prompt is stale; don't jack in
-  // under an upgrade screen or the pause menu
-  if (uiState.showUpgrade || uiState.isPaused || uiState.gameState !== 'PLAYING') return;
+  if (
+    !prompt ||
+    !controlsEnabled() ||
+    uiState.dive ||
+    pendingClaimNodeId ||
+    uiState.health.current <= 0
+  )
+    return;
   const node = nodes.find((n) => n.id === prompt.nodeId);
   if (!node || node.cooldown > 0) return;
-  if (node.claimedBy && node.claimedBy !== selfId()) {
-    announce(`${node.claimedName} IS INSIDE`);
-    haptics.hit();
-    return;
+  if (uiState.isMultiplayer) {
+    if (!uiState.isHost) return requestClaim(node, overclock, false);
+    if (!netHandleClaim(selfId(), uiState.playerName || 'HOST', node.id, overclock)) return;
+    currentVersion = node.version!;
   }
-
-  // Co-op joiner: the node is the host's to hand out. Ask, and open the
-  // mini-game when the grant comes back (netOnBreachGranted). Without the round
-  // trip two players standing on the same door would both dive it.
-  if (uiState.isMultiplayer && !uiState.isHost) {
-    if (pendingClaimNodeId) return; // a claim is already in flight
-    pendingClaimNodeId = node.id;
-    pendingClaimOverclock = overclock;
-    uiState.breachPrompt = null;
-    netSendRequest('breach-claim', { nodeId: node.id, first: !firstBreachDone });
-    haptics.select();
-    return;
-  }
-
-  // Host: arbitrate against ourselves first, so a joiner mid-claim wins the race.
-  if (uiState.isMultiplayer && uiState.isHost) {
-    if (!netHandleClaim(selfId(), uiState.playerName || 'HOST', node.id)) return;
-  }
-  openBreachUI(node, prompt.security, overclock);
+  openBreachUI(node, node.claimSecurity ?? prompt.security, overclock);
 }
 
 /** Actually open the mini-game overlay for a node we now own. */
@@ -691,6 +768,8 @@ function openBreachUI(node: BreachNode, security: number, overclock: boolean): v
   firstBreachDone = true;
   uiState.breachPrompt = null;
   uiState.breachShield = 1;
+  const me = world.with('isLocalPlayer').first;
+  if (me && uiState.isMultiplayer) me.isDiving = true;
   // Park the fighter: a touch drag that opened the breach must not keep
   // steering the ship underneath the mini-game.
   resetVirtualJoystick();
@@ -707,179 +786,241 @@ function openBreachUI(node: BreachNode, security: number, overclock: boolean): v
   haptics.select();
 }
 
-/** SKELETON KEY: skip the mini-game, take the reward (F key / prompt button). */
-/**
- * Consume a skeleton key to bypass the breach mini-game and take the reward.
- * NOTE: skeleton-key bypassed wins do NOT grant rootkits — exploits are hard
- * to get, skeleton keys give you the loot but NOT the rootkit.
- */
-export function useSkeletonKey(): void {
+export function useSkeletonKey() {
   const prompt = uiState.breachPrompt;
-  if (!prompt || uiState.breach || uiState.skeletonKeys <= 0) return;
-  if (uiState.showUpgrade || uiState.isPaused || uiState.gameState !== 'PLAYING') return;
+  if (
+    !prompt ||
+    !controlsEnabled() ||
+    uiState.dive ||
+    pendingClaimNodeId ||
+    uiState.skeletonKeys <= 0
+  )
+    return;
   const node = nodes.find((n) => n.id === prompt.nodeId);
-  if (!node || node.cooldown > 0 || !sceneRef) return;
-
-  firstBreachDone = true;
+  const p = world.with('isLocalPlayer').first;
+  if (!node || !p || node.cooldown > 0 || !sceneRef || !p.health || p.health.current <= 0) return;
+  if (uiState.isMultiplayer) {
+    if (!uiState.isHost) return requestClaim(node, false, true);
+    netHandleClaim(selfId(), uiState.playerName || 'HOST', node.id, false, true);
+    return;
+  }
   uiState.skeletonKeys--;
-  uiState.breachPrompt = null;
-  announce('SKELETON KEY — ICE BYPASSED');
-  grantReward(node, false);
-  node.cooldown = node.kind === 'depot' ? COOLDOWN_WIN_DEPOT : COOLDOWN_WIN;
+  payBreach(node, p, true, 1, 0);
+  node.cooldown = winCooldown(node);
   setNodeReadyLook(node, false);
 }
 
-/** The overlay (or the shield drain) reports how the breach ended. */
-/**
- * Resolve the breach mini-game with the given outcome and apply rewards or penalties.
- *
- * @param {'win' | 'fail' | 'abort'} outcome - how the breach ended
- */
-export function resolveBreach(outcome: 'win' | 'fail' | 'abort'): void {
+export function resolveBreach(outcome: BreachReport['outcome']) {
   const breach = uiState.breach;
   if (!breach) return;
   const node = nodes.find((n) => n.id === breach.nodeId);
   uiState.breach = null;
-  flushDeferredLevelUps();
   if (!node) return;
-
   if (outcome === 'win') {
-    // Win → jack INTO the breach dive. The dive owns the rest of the
-    // win-resolution flow now: on dive WIN-exit it calls
-    // completeBreachWin() (grantReward + cooldown + opened=true); on a
-    // dive FAIL/abort exit it calls completeBreachFail(). We therefore
-    // return early without touching cooldown/reward here.
-    //
-    // This runs in co-op too, for host and joiner alike. The dive is a local
-    // sub-experience; the arena keeps simulating around the diver's kneeling
-    // body (see main.ts) and the node stays claimed until they report back.
     enterDive(node, breach.overclock, breach.security, sceneRef);
     return;
-  } else if (outcome === 'fail') {
-    node.cooldown = COOLDOWN_FAIL;
+  }
+  if (outcome === 'fail') {
     announce('TRACE DETECTED — LOCKED OUT');
     haptics.hit();
-    // High-stakes fails bite back: the ICE dispatches a hunter
-    if (breach.security >= 3 || breach.overclock) spawnTracer(node);
-    reportResolve(node, 'fail');
+    if (!uiState.isMultiplayer && (breach.security >= 3 || breach.overclock)) spawnTracer(node);
+  }
+  if (uiState.isMultiplayer) {
+    reportResolve(node, outcome);
+    const me = world.with('isLocalPlayer').first;
+    if (me) me.isDiving = false;
   } else {
-    node.cooldown = COOLDOWN_ABORT;
-    reportResolve(node, 'abort');
+    node.cooldown = outcome === 'fail' ? COOLDOWN_FAIL : COOLDOWN_ABORT;
+    setNodeReadyLook(node, false);
   }
-  setNodeReadyLook(node, false);
+  flushDeferredLevelUps();
 }
 
-/**
- * Compute a 0..1 quality score from the dive outcome. Closer to 1 = a cleaner
- * clear. Used to scale loot quantities and gate rootkit grants.
- *
- * Trace is the dive's only clock, so `1 - trace/traceMax` already IS "how much
- * of the budget you had left" — there is no separate elapsed-time term to add
- * (the old version double-counted, penalising slow clears twice, and the
- * penalty was calibrated against a 30s target that no verb could hit).
- */
-function computeDiveQuality(outcome: DiveOutcome): number {
-  const headroom = 1 - outcome.trace / outcome.traceMax;
-  return clamp01(0.35 + headroom * 0.55 + outcome.bonus * 0.2 + (outcome.overclock ? 0.1 : 0));
-}
-
-/**
- * Apply the full breach-WIN resolution (called by BreachDiveSystem on a
- * dive WIN-exit). Replicates the old resolveBreach win branch (grantReward +
- * cooldown + setNodeReadyLook) and additionally marks the node permanently
- * BREACHED. `grantReward` stays module-private; this is the public seam.
- *
- * The rootkit grant is synchronous. It used to run in a fire-and-forget async
- * IIFE around `await import(/* @vite-ignore *\/ path)` with a runtime variable
- * path, to "gracefully degrade" if ExploitRegistry were absent. It is not
- * absent — this module already imports it statically — and the indirection
- * silently broke every production build: @vite-ignore leaves the specifier
- * alone, so the bundle shipped a literal '../core/ExploitRegistry' that the
- * browser resolved against /assets/ to /core/ExploitRegistry, which 404s. The
- * catch swallowed it and returned null, so the ONLY source of exploits in the
- * game never fired for anyone who played a real build.
- */
-export function completeBreachWin(node: BreachNode, outcome: DiveOutcome): void {
-  const quality = computeDiveQuality(outcome);
-  const isFirstBreach = !node.opened;
-
-  if (isFirstBreach) {
-    announce('BREACHED — ' + node.name);
-  }
-
-  grantReward(node, outcome.overclock, quality, outcome.bonus);
-
-  // Rootkit grant: fire-and-forget async. Never awaited, never throws.
-  // Skeleton-key bypassed wins skip this entirely (useSkeletonKey calls
-  // grantReward directly — exploits are hard to get, skeleton keys give
-  // loot but NOT rootkits).
-  // ROOTKIT GATE. This is the ONLY source of exploits in the whole game,
-  // so the gate has to be reachable AND legible — see
-  // ExploitRegistry.qualifiesForRootkit for the rule and why the old one
-  // (security >= 2 AND trace <= 60% AND a vault kind AND an OVERCLOCKED
-  // breach, none of it stated anywhere) never fired for real players.
-  //
-  // Slots still hard-cap the total at 3, so a re-hackable vault cannot be
-  // farmed past the ceiling.
-  const player = world.with('isLocalPlayer', 'position').first;
-  if (player) {
-    const traceFraction = outcome.traceMax > 0 ? outcome.trace / outcome.traceMax : 1;
-    const owned = (player.exploitSlots ?? []).filter(Boolean).length;
-    const qualifies = qualifiesForRootkit(node.kind, outcome.security, traceFraction, owned);
-    // Every rejection below this point is silent by design — a player who
-    // "beat the vault" and got nothing has no way to tell whether they missed
-    // the gate, filled their slots, or hit a bug. Under ?debug, say which.
-    dlog('[rootkit] gate', {
-      kind: node.kind,
-      kindEligible: ROOTKIT_KINDS.has(node.kind),
-      security: outcome.security,
-      traceFraction: Number(traceFraction.toFixed(2)),
-      owned,
-      qualifies,
-    });
-    if (qualifies) {
-      const granted = tryGrantRootkit(player, node.kind, outcome.overclock);
-      dlog('[rootkit] grant', granted ? granted.id : 'NONE (slots full or all owned)');
-      if (granted) {
-        announce('ROOTKIT ACQUIRED — ' + granted.name);
-        playLevelUp();
-
-        // First one ever: stop the run and explain what just happened. The slot
-        // only appears in the loadout bar once this has been read.
-        if (!uiState.exploitsRevealed) {
-          uiState.exploitTutorial = {
-            name: granted.name,
-            icon: granted.icon,
-            desc: granted.desc,
-            tag: formatBehaviourTag(granted),
-            rarity: granted.rarity ?? 'rare',
-          };
-        }
-      }
-    }
-  }
-
-  node.cooldown = node.kind === 'depot' ? COOLDOWN_WIN_DEPOT : COOLDOWN_WIN;
+export function completeBreachWin(node: BreachNode, outcome: DiveOutcome) {
+  if (uiState.isMultiplayer) return reportResolve(node, 'win', outcome);
+  const player = world.with('isLocalPlayer').first;
+  if (!player) return;
+  node.claimSecurity = outcome.security;
+  node.claimOverclock = outcome.overclock;
+  payBreach(
+    node,
+    player,
+    false,
+    clamp01(outcome.trace / Math.max(1, outcome.traceMax)),
+    clamp01(outcome.bonus),
+  );
+  node.claimSecurity = node.claimOverclock = undefined;
   node.opened = true;
+  node.cooldown = winCooldown(node);
   setNodeReadyLook(node, false);
-  reportResolve(node, 'win');
 }
 
-/**
- * Apply a dive FAIL/abort resolution (called by BreachDiveSystem on a dive
- * non-win exit). For Chunk 2 this mirrors the old fail cooldown + look; Chunk
- * 3 will rewire the fail path to spawn an ambush at the dive exit.
- */
-export function completeBreachFail(node: BreachNode): void {
-  node.cooldown = COOLDOWN_FAIL;
+export function completeBreachFail(node: BreachNode, outcome: DiveOutcome) {
   announce('DIVE ABORTED — LOCKED OUT');
   haptics.hit();
+  if (uiState.isMultiplayer) return reportResolve(node, 'fail', outcome);
+  if (sceneRef) spawnAmbush(sceneRef, node, outcome.trace, outcome.elapsed, outcome.overclock);
+  node.cooldown = COOLDOWN_FAIL;
   setNodeReadyLook(node, false);
-  reportResolve(node, 'fail');
 }
 
-// legacyWinResolve (instant loot grant, no dive) is gone: co-op now runs the
-// real dive for host and joiner alike, so nothing needs the downgraded path.
+function payBreach(node: BreachNode, player: Entity, key: boolean, trace: number, bonus: number) {
+  const scene = sceneRef;
+  if (!scene) return;
+  const overclock = node.claimOverclock === true;
+  const quality = key
+    ? 0.5
+    : clamp01(0.35 + (1 - trace) * 0.55 + bonus * 0.2 + (overclock ? 0.1 : 0));
+  const x = node.doorX + node.dirX * 2.5,
+    z = node.doorZ + node.dirZ * 2.5;
+  const receipt: Receipt = {
+    nodeId: node.id,
+    version: node.version ?? 0,
+    security: node.claimSecurity ?? 0,
+    overclock,
+    trace,
+    bonus,
+    key,
+    fallback: false,
+  };
+  function credits(value: number) {
+    awardCredits(player, value);
+  }
+  switch (node.kind) {
+    case 'depot': {
+      const types = ['medkit', 'magnet', 'bomb'];
+      const count = scaleQty(overclock ? 4 : 2, quality);
+      for (let i = 0; i < count; i++) {
+        const a = (i / count) * Math.PI * 2;
+        world.add({
+          isPickup: true,
+          pickupType: types[Math.floor(Math.random() * 3)],
+          position: new THREE.Vector3(x + Math.cos(a) * 1.8, 0.8, z + Math.sin(a) * 1.8),
+          velocity: new THREE.Vector3(),
+        });
+      }
+      credits(scaleQty(overclock ? 14 : 7, quality) * 3);
+      break;
+    }
+    case 'armory':
+      receipt.fallback = !player.weaponSlots?.some((slot) => canLevelUp(slot.weaponId, slot.level));
+      if (receipt.fallback) spawnChest(scene, x, z, 'epic');
+      break;
+    case 'bank':
+      spawnChest(scene, x, z, overclock || quality >= 0.85 ? 'epic' : 'rare');
+      credits(scaleQty(overclock ? 20 : 10, quality) * 4);
+      break;
+    case 'relay': {
+      const duration = overclock ? 45 : 30;
+      if (node.shrineKind === 'fire') player.fireTimer = duration;
+      if (node.shrineKind === 'armor') player.armorTimer = duration;
+      if (node.shrineKind === 'speed') player.speedTimer = duration;
+      uiState.relaySlowTimer = overclock ? 12 : 8;
+      break;
+    }
+    case 'substation':
+      empBlast(
+        scene,
+        node.doorX,
+        node.doorZ,
+        overclock ? 65 : 45,
+        overclock ? 140 : 80,
+        player.connectionId,
+      );
+      break;
+    case 'stashden':
+      receipt.fallback = !!player.passiveSlots?.some((s) => s.passiveId === 'scavenger_chip');
+      if (receipt.fallback) spawnChest(scene, x, z, 'epic');
+      if (bonus >= 0.66) spawnChest(scene, x + 2.5, z + 2.5, 'epic');
+      credits(scaleQty(Math.round((overclock ? 16 : 8) * (1 + bonus)), quality) * 4);
+      break;
+  }
+  if (node.kind === 'armory' && !receipt.fallback)
+    player.bonusUpgrades = (player.bonusUpgrades ?? 0) + (overclock ? 2 : 1);
+  if (node.kind === 'stashden') player.scavengerEarned = true;
+  if (
+    !key &&
+    qualifiesForRootkit(
+      node.kind,
+      receipt.security,
+      trace,
+      player.exploitSlots?.filter(Boolean).length ?? 0,
+    )
+  )
+    player.rootkitBudget = Math.min(3, (player.rootkitBudget ?? 0) + 1);
+  if (player.isLocalPlayer) applyBreachReward(receipt, node);
+  else if (player.connectionId)
+    netSendDirect(player.connectionId, 'reward', { kind: 'breach', receipt });
+}
+
+/** Personal progression is applied on exactly one client. A replayed receipt
+ * cannot award extra levels or a second exploit. */
+export function applyBreachReward(
+  reward: Receipt,
+  node = nodes.find((n) => n.id === reward?.nodeId),
+) {
+  const player = world.with('isLocalPlayer').first;
+  if (!player || !node || !reward) return;
+  if (uiState.isMultiplayer) {
+    if (!Number.isSafeInteger(reward.version) || reward.version <= (received.get(node.id) ?? 0))
+      return;
+    received.set(node.id, reward.version);
+    if (reward.key && !uiState.isHost) uiState.skeletonKeys = Math.max(0, uiState.skeletonKeys - 1);
+  }
+  pendingClaimNodeId = '';
+  firstBreachDone = true;
+  uiState.breachPrompt = null;
+  playChestOpen();
+  haptics.reward();
+  switch (node.kind) {
+    case 'depot':
+      announce('DEPOT CRACKED — SUPPLIES DISPENSED');
+      break;
+    case 'bank':
+      announce('DATA BANK DRAINED');
+      break;
+    case 'armory': {
+      const first = reward.fallback ? null : upgradeRandomOwnedWeapon();
+      const second = first && reward.overclock ? upgradeRandomOwnedWeapon() : null;
+      announce(
+        first
+          ? 'ARMORY — ' + first + (second ? ' + ' + second : '') + ' UPGRADED'
+          : 'ARMORY — EPIC CHEST RELEASED',
+      );
+      break;
+    }
+    case 'stashden':
+      if (!reward.fallback && grantScavengerChip(player)) {
+        recalculateStats(player);
+        playLevelUp();
+        announce('SCAVENGER CHIP ACQUIRED');
+      } else announce('STASH DEN LOOTED');
+      if (reward.bonus >= 0.66) announce('DEEP STACK BANKED — DOUBLE PAYOUT');
+      break;
+    case 'relay':
+      if (node.shrineKind) grantShrineBuff(node.shrineKind, reward.overclock ? 45 : 30);
+      break;
+    case 'substation':
+      announce('SUBSTATION EMP — GRID PURGED');
+      break;
+  }
+  if (reward.key) return;
+  const owned = (player.exploitSlots ?? []).filter(Boolean).length;
+  if (!qualifiesForRootkit(node.kind, reward.security, reward.trace, owned)) return;
+  const granted = tryGrantRootkit(player, node.kind, reward.overclock);
+  if (!granted) return;
+  announce('ROOTKIT ACQUIRED — ' + granted.name);
+  playLevelUp();
+  if (!uiState.exploitsRevealed) {
+    uiState.exploitTutorial = {
+      name: granted.name,
+      icon: granted.icon,
+      desc: granted.desc,
+      tag: formatBehaviourTag(granted),
+      rarity: granted.rarity ?? 'rare',
+    };
+  }
+}
 
 function spawnTracer(node: BreachNode): void {
   if (!sceneRef) return;
@@ -906,118 +1047,28 @@ function scaleQty(base: number, quality: number): number {
   return Math.max(1, Math.round(base * (0.6 + quality)));
 }
 
-function grantReward(
-  node: BreachNode,
-  overclock: boolean,
-  quality: number = 0.5,
-  bonus: number = 0,
+const empRings = [
+  { outer: 0.2, life: 0.55, geometry: new THREE.RingGeometry(0.18, 0.2, 32) },
+  { outer: 0.15, life: 0.75, geometry: new THREE.RingGeometry(0.13, 0.15, 32) },
+] as const;
+
+function empBlast(
+  scene: THREE.Scene,
+  x: number,
+  z: number,
+  radius: number,
+  damage: number,
+  ownerId?: string,
 ): void {
-  const scene = sceneRef;
-  const player = world.with('isLocalPlayer', 'position').first;
-  if (!scene || !player) return;
-  playChestOpen();
-  haptics.reward();
-
-  const dropX = node.doorX + node.dirX * 2.5;
-  const dropZ = node.doorZ + node.dirZ * 2.5;
-
-  switch (node.kind) {
-    case 'depot': {
-      const types = ['medkit', 'magnet', 'bomb'];
-      const n = scaleQty(overclock ? 4 : 2, quality);
-      for (let i = 0; i < n; i++) {
-        const a = (i / n) * Math.PI * 2;
-        world.add({
-          isPickup: true,
-          pickupType: types[Math.floor(Math.random() * 3)],
-          position: new THREE.Vector3(dropX + Math.cos(a) * 1.8, 0.8, dropZ + Math.sin(a) * 1.8),
-          velocity: new THREE.Vector3(),
-        });
-      }
-      const credits = scaleQty(overclock ? 14 : 7, quality);
-      for (let i = 0; i < credits; i++) {
-        const a = (i / credits) * Math.PI * 2;
-        spawnCredit(scene, dropX + Math.cos(a) * 3, dropZ + Math.sin(a) * 3, 3);
-      }
-      announce('DEPOT CRACKED — SUPPLIES DISPENSED');
-      break;
-    }
-    case 'armory': {
-      const first = upgradeRandomOwnedWeapon();
-      const second = overclock ? upgradeRandomOwnedWeapon() : null;
-      if (first) {
-        announce(
-          second
-            ? `ARMORY: ${first} + ${second} UPGRADED`
-            : `ARMORY: ${first.toUpperCase()} UPGRADED`,
-        );
-      } else {
-        // Everything maxed — the armory pays out in kind instead
-        spawnChest(scene, dropX, dropZ, 'epic');
-        announce('ARMORY: ARSENAL MAXED — VAULT CHEST RELEASED');
-      }
-      break;
-    }
-    case 'bank': {
-      const bankRarity: 'rare' | 'epic' = overclock || quality >= 0.85 ? 'epic' : 'rare';
-      spawnChest(scene, dropX, dropZ, bankRarity);
-      const credits = scaleQty(overclock ? 20 : 10, quality);
-      for (let i = 0; i < credits; i++) {
-        const a = (i / credits) * Math.PI * 2;
-        spawnCredit(scene, dropX + Math.cos(a) * 3.2, dropZ + Math.sin(a) * 3.2, 4);
-      }
-      announce('DATA BANK DRAINED');
-      break;
-    }
-    case 'relay': {
-      if (node.shrineKind) grantShrineBuff(node.shrineKind, overclock ? 45 : 30);
-      uiState.relaySlowTimer = overclock ? 12 : 8;
-      break;
-    }
-    case 'substation': {
-      const radius = overclock ? 65 : 45;
-      const damage = overclock ? 140 : 80;
-      empBlast(scene, node.doorX, node.doorZ, radius, damage);
-      announce('SUBSTATION EMP — GRID PURGED');
-      break;
-    }
-    case 'stashden': {
-      if (grantScavengerChip(player)) {
-        announce('SCAVENGER CHIP ACQUIRED — SLUMS EXCLUSIVE');
-        playLevelUp();
-      } else {
-        spawnChest(scene, dropX, dropZ, 'epic');
-        announce('STASH DEN LOOTED');
-      }
-      // The banked stack is the whole point of the gamble verb — a deep stack
-      // pays a second chest on top of the scaled credit shower.
-      if (bonus >= 0.66) {
-        spawnChest(scene, dropX + 2.5, dropZ + 2.5, 'epic');
-        announce('DEEP STACK BANKED — DOUBLE PAYOUT');
-      }
-      const credits = scaleQty(Math.round((overclock ? 16 : 8) * (1 + bonus)), quality);
-      for (let i = 0; i < credits; i++) {
-        const a = (i / credits) * Math.PI * 2;
-        spawnCredit(scene, dropX + Math.cos(a) * 2.6, dropZ + Math.sin(a) * 2.6, 4);
-      }
-      break;
-    }
-  }
-}
-
-function empBlast(scene: THREE.Scene, x: number, z: number, radius: number, damage: number): void {
   // Expanding shock rings (same primitive as the LOGIC BOMB pickup)
-  for (const [inner, life] of [
-    [0.2, 0.55],
-    [0.15, 0.75],
-  ] as const) {
+  for (const { outer, life, geometry } of empRings) {
     const ringMat = new THREE.MeshBasicMaterial({
       color: 0x9dff57,
       transparent: true,
       opacity: 0.8,
       side: THREE.DoubleSide,
     });
-    const ring = new THREE.Mesh(new THREE.RingGeometry(inner - 0.02, inner, 32), ringMat);
+    const ring = new THREE.Mesh(geometry, ringMat);
     ring.rotation.x = -Math.PI / 2;
     ring.position.set(x, 0.3, z);
     scene.add(ring);
@@ -1028,19 +1079,21 @@ function empBlast(scene: THREE.Scene, x: number, z: number, radius: number, dama
       transform: ring,
       lifeTimer: 0,
       maxLife: life,
-      ringGrow: radius / inner - 1,
+      ringGrow: radius / outer - 1,
     });
   }
 
   for (const enemy of [...world.with('isEnemy', 'position', 'health')]) {
-    if (!enemy.health) continue;
+    if (!enemy.health || enemy.isICE || enemy.health.current <= 0) continue;
     const dx = enemy.position.x - x;
     const dz = enemy.position.z - z;
     if (dx * dx + dz * dz > radius * radius) continue;
+    creditDamage(ownerOf(ownerId), Math.min(damage, enemy.health.current));
     enemy.health.current -= damage;
     enemy.stunTimer = 2.0;
     enemy.hitFlashTimer = 0.15;
-    if (enemy.health.current <= 0) handleEnemyDeath(enemy, sceneRef!);
+    if (enemy.health.current <= 0 && !enemy.isBoss)
+      handleEnemyDeath(enemy, scene, '', 0x9dff57, ownerId);
   }
 }
 
@@ -1050,7 +1103,21 @@ function bindKeys(): void {
   if (keysBound || typeof window === 'undefined') return;
   keysBound = true;
   window.addEventListener('keydown', (e) => {
-    if (!uiState.breachPrompt || uiState.breach || uiState.gameState !== 'PLAYING') return;
+    if (
+      e.defaultPrevented ||
+      e.repeat ||
+      e.ctrlKey ||
+      e.metaKey ||
+      e.altKey ||
+      !controlsEnabled() ||
+      !uiState.breachPrompt
+    )
+      return;
+    if (
+      e.target instanceof HTMLElement &&
+      e.target.closest('input,select,textarea,[contenteditable=true]')
+    )
+      return;
     if (e.code === 'KeyE') startBreach(false);
     else if (e.code === 'KeyQ') startBreach(true);
     else if (e.code === 'KeyF') useSkeletonKey();
@@ -1058,7 +1125,7 @@ function bindKeys(): void {
 }
 
 /** Debug (?debug console): drive the breach flow from automated tests. */
-if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('debug')) {
+if (DEBUG) {
   (window as unknown as { __breach: object }).__breach = {
     startBreach,
     resolveBreach,
@@ -1073,7 +1140,13 @@ if (typeof window !== 'undefined' && new URLSearchParams(window.location.search)
  */
 export function resetBreachSystem(): void {
   firstBreachDone = false;
+  pendingClaimNodeId = '';
+  currentVersion = 0;
+  received.clear();
   for (const node of nodes) {
+    node.claimedBy = node.claimedName = '';
+    node.version = 0;
+    node.claimOverclock = node.shield = node.claimSecurity = undefined;
     node.cooldown = 0;
     node.opened = false;
     setNodeReadyLook(node, true);
@@ -1088,7 +1161,66 @@ export function resetBreachSystem(): void {
   resetBreachDiveSystem();
 }
 
-// --- TICK ---
+function tickPartyShields(dt: number) {
+  // Only ever materialize the horde if someone is using a terminal. The same
+  // pass counts pressure on all active claims, even when the host is diving.
+  let active = false;
+  for (const n of nodes)
+    if (n.claimedBy) {
+      active = true;
+      n.pressure = 0;
+    }
+  if (!active) return;
+  for (const enemy of world.with('isEnemy', 'position')) {
+    if (enemy.isICE) continue;
+    for (const n of nodes) {
+      if (!n.claimedBy || (n.pressure ?? 0) >= 8) continue;
+      if ((n.doorX - enemy.position.x) ** 2 + (n.doorZ - enemy.position.z) ** 2 < 81)
+        n.pressure = (n.pressure ?? 0) + 1;
+    }
+  }
+  for (const n of nodes) {
+    if (!n.claimedBy) continue;
+    const p = ownerOf(n.claimedBy);
+    if (!p || p.away || !p.health || p.health.current <= 0) {
+      release(n, COOLDOWN_ABORT);
+      continue;
+    }
+    const inDive = p.isLocalPlayer ? !!uiState.dive : p.breachPhase === 'dive';
+    const near = n.pressure ?? 0;
+    n.shield = clamp01(
+      (p.breachShield ?? n.shield ?? 1) + dt * (near ? -near * (inDive ? 0.005 : 0.01) : 0.08),
+    );
+    p.breachShield = n.shield;
+    p.terminalId = n.id;
+    p.isDiving = true;
+    p.invulnTimer = Math.max(0.35, p.invulnTimer ?? 0);
+    if (p.isLocalPlayer) uiState.breachShield = n.shield;
+    if (n.shield <= 0) {
+      const id = n.claimedBy;
+      release(n, COOLDOWN_FAIL);
+      if (p.isLocalPlayer) cancelBreach('BREACH SHIELD DOWN — EJECTED');
+      else
+        netSendDirect(id, 'breach-denied', {
+          reason: 'BREACH SHIELD DOWN — EJECTED',
+          ejected: true,
+        });
+    }
+  }
+}
+
+export function cancelBreach(reason: string) {
+  pendingClaimNodeId = '';
+  if (uiState.dive) resetBreachDiveSystem();
+  uiState.breach = null;
+  uiState.breachPrompt = null;
+  const me = world.with('isLocalPlayer').first;
+  if (me) {
+    me.isDiving = false;
+    me.breachShield = me.terminalId = undefined;
+  }
+  if (reason) announce(reason);
+}
 
 /**
  * Per-frame breach tick: manage cooldowns, pulse ready rings, drive the
@@ -1115,83 +1247,29 @@ export function BreachSystem(dt: number, scene: THREE.Scene): void {
     if (node.cooldown > 0) {
       node.cooldown -= dt;
       if (node.cooldown <= 0) setNodeReadyLook(node, true);
-    } else if (node.ringMat && !node.opened) {
+    } else if (node.ringMat && !node.opened && !node.claimedBy) {
       // Skip the per-frame pulse for BREACHED nodes — their ring is a
       // permanent red scar, not a "ready to jack in" beacon.
       node.ringMat.opacity = 0.35 + 0.18 * Math.sin(now * 3 + i * 1.7);
     }
   }
 
-  // Doors are live for EVERY player, host or joiner. Node ownership is
-  // arbitrated by the host (see netHandleClaim) rather than by refusing to
-  // show joiners a prompt — which is what used to make half the party
-  // spectators to the game's headline mechanic.
+  if (uiState.isMultiplayer && uiState.isHost) tickPartyShields(dt);
+  if (pendingClaimNodeId && performance.now() - pendingSince > 4500)
+    netOnBreachDenied('TERMINAL UNAVAILABLE — TRY AGAIN');
   const player = world.with('isLocalPlayer', 'position', 'health').first;
   if (!player || !player.health || player.health.current <= 0) {
-    if (uiState.breachPrompt) uiState.breachPrompt = null;
-    // Going down while jacked in has to END the session, not freeze it. This
-    // guard used to return before the upkeep below, so a downed diver stayed
-    // `isDiving` forever — and since PlayerControlSystem zeroes velocity and
-    // WeaponSystem skips firing for ANY diving player, they came back from the
-    // revive unable to move or shoot for the rest of the run.
-    if (player && (uiState.breach || uiState.dive)) {
-      announce('CONNECTION LOST — OPERATOR DOWN');
-      if (uiState.dive) ejectDive();
-      else resolveBreach('abort');
-      player.isDiving = false;
-    }
+    uiState.breachPrompt = null;
+    if (uiState.breach || uiState.dive) cancelBreach('CONNECTION LOST — OPERATOR DOWN');
     return;
   }
-  // Belt and braces: never leave a live player parked as a diver when no dive
-  // is actually running locally.
-  if (player.isDiving && !uiState.dive) player.isDiving = false;
-
-  // Mid-breach upkeep: the fighter kneels at the terminal under a shield.
-  // This covers the DIVE as well as the mini-game — in co-op the arena keeps
-  // running for the whole time the pilot is in cyberspace, which is exactly
-  // when their body is most defenceless and the team has a job to do.
   if (uiState.breach || uiState.dive) {
-    if (!uiState.isMultiplayer) {
-      // Solo: shield holds — but the pile-up outside is real
-      player.invulnTimer = Math.max(player.invulnTimer ?? 0, 0.3);
-    } else {
-      // Co-op defend-the-hacker: every enemy near the door eats the shield.
-      //
-      // Rates are per-enemy-per-second against a 0..1 bar, so the wall-clock
-      // budget is (1 / (rate * enemies)). The old 0.025 with a cap of 10 meant
-      // 0.25/s — the shield was gone in FOUR SECONDS at ordinary horde density,
-      // which read as "the hacking timer is way too fast in multiplayer",
-      // because this bar is the clock the player actually watches. A dive runs
-      // 40-55s, so it gets a gentler rate still.
-      //
-      // The shield also REGENERATES when the door is clear. Without that,
-      // teammates clearing the swarm produced no visible reward and the breach
-      // was doomed the moment it dipped.
-      const DRAIN_PER_ENEMY = uiState.dive ? 0.005 : 0.01;
-      const NEAR_CAP = 8;
-      const REGEN = 0.08;
-      let near = 0;
-      for (const enemy of world.with('isEnemy', 'position')) {
-        const dx = enemy.position.x - player.position.x;
-        const dz = enemy.position.z - player.position.z;
-        if (dx * dx + dz * dz < 81) {
-          near++;
-          if (near >= NEAR_CAP) break;
-        }
-      }
-      if (near > 0) uiState.breachShield -= near * DRAIN_PER_ENEMY * dt;
-      else uiState.breachShield = Math.min(1, uiState.breachShield + REGEN * dt);
-      if (uiState.breachShield > 0) {
-        player.invulnTimer = Math.max(player.invulnTimer ?? 0, 0.3);
-      } else {
-        announce('BREACH SHIELD DOWN — EJECTED');
-        // The shield can now collapse mid-DIVE too, not just mid-mini-game.
-        // Route to the right ejector: resolveBreach only understands the
-        // overlay, and would no-op while uiState.breach is already null.
-        if (uiState.dive) ejectDive();
-        else resolveBreach('abort');
-      }
-    }
+    if (!uiState.isMultiplayer) player.invulnTimer = Math.max(player.invulnTimer ?? 0, 0.35);
+    return;
+  }
+  if (player.isDiving && !player.terminalId) player.isDiving = false;
+  if (pendingClaimNodeId || !controlsEnabled()) {
+    uiState.breachPrompt = null;
     return;
   }
 
@@ -1199,7 +1277,7 @@ export function BreachSystem(dt: number, scene: THREE.Scene): void {
   let best: BreachNode | null = null;
   let bestD = DOOR_RADIUS * DOOR_RADIUS;
   for (const node of nodes) {
-    if (node.cooldown > 0) continue;
+    if (node.cooldown > 0 || node.claimedBy) continue;
     const dx = player.position.x - node.doorX;
     const dz = player.position.z - node.doorZ;
     const d = dx * dx + dz * dz;

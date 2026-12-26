@@ -231,18 +231,19 @@ textarea {
   position: absolute;
   top: 0;
   left: 0;
-  font-family: var(--font-heading);
+  font-family: var(--font-body);
+  font-variant-numeric: tabular-nums;
   font-weight: 800;
-  font-size: 1.05rem;
+  font-size: 0.93rem;
   color: #ffffff;
-  -webkit-text-stroke: 3px rgba(0, 0, 0, 0.55);
+  -webkit-text-stroke: 3px rgba(0, 0, 0, 0.82);
   paint-order: stroke fill;
   will-change: transform, opacity;
   white-space: nowrap;
 }
 
 .damage-number.big {
-  font-size: 1.5rem;
+  font-size: 1.15rem;
   color: var(--color-gold);
 }
 
@@ -251,28 +252,66 @@ textarea {
 }
 
 .damage-number.player {
-  font-size: 1.4rem;
+  font-size: 1.28rem;
   color: var(--color-secondary);
 }
 
 .damage-number.crit {
-  font-size: 1.75rem;
+  font-size: 1.22rem;
   color: #ffaa00;
   text-shadow: 0 0 8px rgba(255, 170, 0, 0.7);
   -webkit-text-stroke: 4px rgba(4, 6, 15, 0.9);
 }
 
-@media (max-width: 600px) {
+@media (max-width: 600px), (max-height: 490px) {
   .damage-number {
-    font-size: 0.9rem;
+    font-size: 0.8rem;
   }
   .damage-number.big {
-    font-size: 1.2rem;
+    font-size: 0.94rem;
   }
   .damage-number.player {
     font-size: 1.15rem;
   }
   .damage-number.crit {
-    font-size: 1.35rem;
+    font-size: 1.02rem;
   }
+}
+
+#game-recovery {
+  position: fixed;
+  inset: 0;
+  z-index: 20000;
+  display: grid;
+  place-items: center;
+  background: rgba(2, 6, 19, 0.94);
+  padding: 1rem;
+  overflow: auto;
+}
+#game-recovery > div {
+  padding: clamp(1.25rem, 5vw, 2.4rem);
+  max-width: 27rem;
+  background: linear-gradient(150deg, #142745, #071225 65%);
+  border: 1px solid #37577a;
+  border-radius: 18px;
+  box-shadow: 0 18px 80px #0008;
+}
+#game-recovery small {
+  color: var(--color-primary);
+  font: 700 0.75rem var(--font-mono);
+  letter-spacing: 0.16em;
+}
+#game-recovery h1 {
+  margin: 0.6rem 0;
+  font-size: clamp(1.4rem, 5vw, 2rem);
+  line-height: 1.15;
+}
+#game-recovery p {
+  color: #c1d5eb;
+  line-height: 1.55;
+  margin: 0 0 1.5rem;
+}
+#game-recovery button {
+  width: 100%;
+  min-height: 48px;
 }

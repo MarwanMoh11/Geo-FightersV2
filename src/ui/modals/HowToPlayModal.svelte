@@ -1,334 +1,470 @@
 <script lang="ts">
-  /**
-   * The reference the first-run briefing deliberately doesn't try to be.
-   *
-   * Reachable from the main menu and from the pause screen, so a player who
-   * skipped onboarding, came back a month later, or just met a system they
-   * don't recognise is never stranded. Controls adapt to the device rather
-   * than listing keys to someone holding a phone.
-   */
-  import { uiState } from '../../core/UIState.svelte.ts';
+  import { uiState } from '../../core/UIState.svelte';
   import { playMenuClick } from '../../core/audio';
   import Modal from '../Modal.svelte';
+  import Icon from '../Icon.svelte';
   import TutorialDemo from '../breach/TutorialDemo.svelte';
+  import { tabKeys } from '../controls/tabKeys';
+  import EnemyGuide from './EnemyGuide.svelte';
 
-  let tab = $state<'controls' | 'loop' | 'systems'>('controls');
+  const id = $props.id();
+  const touch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+  const tabs = ['Controls', 'The run', 'Systems', 'Co-op', 'Enemies'];
+  const pad = $derived(uiState.usingGamepad);
+  const controls = $derived([
+    [
+      'WASD',
+      'Drag',
+      'Stick',
+      pad
+        ? 'Move and navigate with the left stick or D-pad.'
+        : touch
+          ? 'Drag anywhere to steer.'
+          : 'Move with WASD or the arrow keys.',
+    ],
+    ['Space', 'Lightning', 'A', 'Use your fighter’s Overclock when the meter is full.'],
+    ['E', 'Jack in', 'X', 'Start a hack at a data node.'],
+    ['Q', 'Overclock', 'RB', 'Try a harder breach for better loot.'],
+    ['F', 'Key', 'LB', 'Spend a skeleton key to skip the hack and dive for a basic reward.'],
+    ['G', 'Ping', 'Y', 'Mark your position for the squad, even when down.'],
+    [
+      '1–9',
+      'Tap a card',
+      'A',
+      pad
+        ? 'Confirm a choice or select a card.'
+        : touch
+          ? 'Pick an upgrade or protocol.'
+          : 'Pick a card by number, or use arrows and Enter.',
+    ],
+    ['P / Esc', 'Pause', 'Start', 'Pause a solo run or open the co-op menu.'],
+    [
+      'Esc',
+      'Eject',
+      'B',
+      pad
+        ? 'Go back in menus. Ejecting from a hack or dive forfeits its reward.'
+        : 'Leave a hack or dive and forfeit its reward.',
+    ],
+  ]);
 
-  const TABS = [
-    { id: 'controls', label: 'Controls' },
-    { id: 'loop', label: 'The run' },
-    { id: 'systems', label: 'Systems' },
+  const run = [
+    [
+      'magnet',
+      'Gather blue XP shards',
+      'Move close to pull them in. Fill the bar below health to level up and choose an upgrade.',
+    ],
+    [
+      'bolt',
+      'Charge Overclock',
+      'Collecting XP fills the meter faster. Each fighter has a different ability.',
+    ],
+    [
+      'box',
+      'Evolve your gear',
+      'Max a weapon and get its matching passive. Open an elite chest after 5:00 to evolve it. Check Evolutions for recipes.',
+    ],
+    [
+      'signal',
+      'Secure the uplink',
+      'Stay in the green ring for five seconds to earn repairs, Overclock charge and credits.',
+    ],
+    [
+      'lock',
+      'Crack the Data Vault',
+      'Move close to the gold padlock so your weapons target it. Empty its health ring within 18 seconds for credits and a chest.',
+    ],
+    ['warn', 'Clear the tracks', 'In The Pit, leave the flashing lane before the train passes.'],
+    [
+      'bolt',
+      'Use the floor panels',
+      'The cyan bolt doubles your fire rate. The purple cross heals you and speeds up both you and the swarm.',
+    ],
+    [
+      'warn',
+      'Lure enemies into leaks',
+      'Red squares drain 12 HP per second. Kill enemies inside them for five times the credit drops. You can fire from outside.',
+    ],
+    [
+      'skull',
+      'Beat System Corruption',
+      'The boss arrives at 8:00. Destroy it or survive to 10:00. Solo pilots can continue in Endless.',
+    ],
+    [
+      'globe',
+      'Unlock Data Core',
+      'Win a run, then select the arena name on the main menu to switch maps. Leave red circles before orbital strikes hit.',
+    ],
+  ] as const;
+  const systems = [
+    [
+      'unlock',
+      'Hack a data node',
+      'Stand at its door and choose Jack in. Beat one of these four challenges before time runs out.',
+    ],
+    [
+      'target',
+      'Survive the dive',
+      'Finish the objective before Trace hits 100%. Destroy ICE enemies to reduce Trace. A lower Trace improves your payout.',
+    ],
+    [
+      'chip',
+      'Collect up to three exploits',
+      'Win a vault dive at a bank, armory or stash den. For your second exploit, beat security 2 or higher at 80% Trace or less. For the third, do it at security 3.',
+    ],
+    [
+      'gauge',
+      'Raise Corruption',
+      'Choose a higher setting in the fighter roster for tougher enemies, more XP and more credits to spend on permanent upgrades.',
+    ],
+  ] as const;
+  const party = [
+    [
+      'friends',
+      'Form a squad of 2–4',
+      'Choose Play with friends and host a lobby. Share the invite link or four-character code. Guests join the host’s arena and Corruption level.',
+    ],
+    [
+      'play',
+      'Ready up',
+      'Pick a fighter in the lobby. When all guests are ready, the host can start the run.',
+    ],
+    [
+      'pause',
+      'The arena stays live',
+      'The squad keeps fighting while you choose upgrades. Your 15-second menu shield recharges as you play.',
+    ],
+    [
+      'health',
+      'Revive a pilot',
+      'When down, drift to an ally or stop steering and ping to follow one automatically. Steer to cancel. Stay close for three seconds to revive at half health.',
+    ],
+    [
+      'shield',
+      'Defend the door',
+      'While a teammate hacks or dives, keep enemies away from the door. Clear the area to recharge its shield.',
+    ],
+    [
+      'signal',
+      'Capture together',
+      'More pilots in the green ring speed up the uplink. Completing it revives downed squadmates.',
+    ],
+  ] as const;
+  const hacks = [
+    ['crack', 'Crack Timer', 'Stop in the lit arc.'],
+    ['cascade', 'Code Cascade', 'Repeat the symbols.'],
+    ['route', 'Circuit Route', 'Connect both sides.'],
+    ['runner', 'Grid Runner', 'Reach the green exit.'],
   ] as const;
 
-  const isTouch =
-    typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
+  let active = $state(0);
+  const sections = [run, systems, party];
+  function select(index: number, tablist: HTMLElement) {
+    active = index;
+    tablist.closest('.menu-scroll')?.scrollTo({ top: 0 });
+  }
+
+  // A controller sends synthetic arrows, which have no native scroll action.
+  // Let focus move to the tabs or footer when the reader reaches an edge.
+  function scrollWithPad(e: KeyboardEvent & { currentTarget: HTMLDivElement }) {
+    if (!pad || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+    const body = e.currentTarget.closest<HTMLElement>('.menu-scroll');
+    if (!body) return;
+    const down = e.key === 'ArrowDown';
+    if (down ? body.scrollTop + body.clientHeight >= body.scrollHeight - 1 : body.scrollTop <= 0)
+      return;
+    e.preventDefault();
+    body.scrollTop += (down ? 1 : -1) * Math.min(96, body.clientHeight / 2);
+  }
 
   function close() {
-    playMenuClick();
     uiState.showHowTo = false;
+    active = 0;
   }
 </script>
 
 <Modal
   open={uiState.showHowTo}
-  eyebrow="Reference"
+  class="guide-dialog"
   title="How to play"
-  size="md"
+  size="lg"
   tone="cyan"
   backdropClose
+  flush
   onclose={close}
 >
-  <div class="ui-tabs" role="tablist" aria-label="How to play sections">
-    {#each TABS as t (t.id)}
-      <button class="ui-tab" role="tab" aria-selected={tab === t.id} onclick={() => (tab = t.id)}>
-        {t.label}
-      </button>
+  <div role="tablist" aria-label="How to play sections">
+    {#each tabs as title, i (title)}
+      <button
+        id="{id}-tab-{i}"
+        role="tab"
+        aria-selected={active === i}
+        aria-controls="{id}-content"
+        tabindex={active === i ? 0 : -1}
+        onclick={(e) => select(i, e.currentTarget)}
+        onkeydown={tabKeys}>{title}</button
+      >
     {/each}
   </div>
 
-  <div class="tab-body">
-    {#if tab === 'controls'}
-      <p class="lead">Aiming and firing are automatic. You only decide where to stand.</p>
-
-      {#if isTouch}
-        <!-- Shown, not described: the stick spawning under a finger and the
-             ship trailing it is the entire control scheme in one loop. -->
-        <div class="demo-frame">
-          <TutorialDemo game="move" />
-        </div>
-        <div class="row">
-          <span class="row-key">Drag anywhere</span>
-          <span class="row-val">Move. A stick appears under your thumb.</span>
-        </div>
-        <div class="row">
-          <span class="row-key">⚡ button</span>
-          <span class="row-val">Fire Overclock once the meter is full.</span>
-        </div>
-        <div class="row">
-          <span class="row-key">Jack in</span>
-          <span class="row-val">Breach a data node you're standing at.</span>
-        </div>
-        <div class="row">
-          <span class="row-key">❚❚ top right</span>
-          <span class="row-val">Pause the run.</span>
-        </div>
-        <p class="note">
-          Left-handed? Settings → Controls moves the ability button to the other side.
-        </p>
-      {:else}
-        <div class="row">
-          <span class="row-key"
-            ><kbd class="kbd">W</kbd><kbd class="kbd">A</kbd><kbd class="kbd">S</kbd><kbd
-              class="kbd">D</kbd
-            ></span
-          >
-          <span class="row-val">Move — arrow keys work too.</span>
-        </div>
-        <div class="row">
-          <span class="row-key"><kbd class="kbd">SPACE</kbd></span>
-          <span class="row-val">Fire Overclock once the meter is full.</span>
-        </div>
-        <div class="row">
-          <span class="row-key"><kbd class="kbd">E</kbd></span>
-          <span class="row-val">Jack into a data node you're standing at.</span>
-        </div>
-        <div class="row">
-          <span class="row-key"><kbd class="kbd">Q</kbd></span>
-          <span class="row-val">Jack in overclocked — harder hack, double loot.</span>
-        </div>
-        <div class="row">
-          <span class="row-key"><kbd class="kbd">1</kbd>–<kbd class="kbd">3</kbd></span>
-          <span class="row-val">Quick-pick an upgrade at level-up.</span>
-        </div>
-        <div class="row">
-          <span class="row-key"><kbd class="kbd">ESC</kbd></span>
-          <span class="row-val">Pause and resume.</span>
-        </div>
-      {/if}
-    {:else if tab === 'loop'}
-      <ol class="steps">
-        <li>
-          <strong>Kite the horde.</strong> Enemies chase you and damage you on contact. Circle, never
-          get surrounded.
-        </li>
-        <li>
-          <strong>Collect shards.</strong> Everything you kill drops XP. Walk over it — the gold bar across
-          the top of the screen is your progress to the next level.
-        </li>
-        <li>
-          <strong>Pick an upgrade.</strong> Every level offers three. New weapons early, levels into what's
-          working later.
-        </li>
-        <li>
-          <strong>Open chests.</strong> Elites drop caches full of upgrades — and late-game chests can
-          evolve a maxed weapon into its final form.
-        </li>
-        <li>
-          <strong>Survive to 10:00.</strong> A Firewall boss wakes at 8:00. Kill it to win, or stay in
-          Endless and chase a score.
-        </li>
-      </ol>
+  <div
+    id="{id}-content"
+    role="tabpanel"
+    tabindex="0"
+    aria-labelledby="{id}-tab-{active}"
+    onkeydown={scrollWithPad}
+  >
+    {#if active === 0}
+      <div class="lead">
+        <Icon name="target" />
+        Aim and fire are automatic. Steer through gaps and collect blue XP shards.
+      </div>
+      <dl>
+        {#each controls as [key, action, button, description] (action)}
+          <div class="control">
+            <dt>
+              {#if pad}<kbd>{button}</kbd>{:else if touch}{action}{:else}<kbd>{key}</kbd>{/if}
+            </dt>
+            <dd>{description}</dd>
+          </div>
+        {/each}
+        {#if pad}
+          <div class="control">
+            <dt><kbd>LB / RB</kbd></dt>
+            <dd>Cycle through menu actions, including sliders and extra options.</dd>
+          </div>
+        {/if}
+      </dl>
+    {:else if active === 4}
+      <EnemyGuide />
     {:else}
-      <div class="sys">
-        <h3 class="sys-title"><span aria-hidden="true">⚡</span> Overclock</h3>
-        <p class="sys-body">
-          The meter under your health fills as you fight. When it's full, trigger it for a short
-          window of overwhelming firepower. Each fighter's Overclock behaves differently.
-        </p>
-      </div>
-      <div class="sys">
-        <h3 class="sys-title"><span aria-hidden="true">🔓</span> Breaching</h3>
-        <p class="sys-body">
-          Data nodes sit around the arena. Stand at one and jack in to play a short hack for gear.
-          Security rating sets both the difficulty and the payout; overclocking a breach doubles the
-          reward and tightens the clock. There are four hacks — each one plays like this:
-        </p>
-        <!-- All four mechanics, playable-looking, before you ever meet one.
-             A player who reads this once is never surprised mid-run. -->
-        <div class="hack-grid">
-          {#each [{ id: 'crack', name: 'Crack Timer' }, { id: 'cascade', name: 'Code Cascade' }, { id: 'route', name: 'Circuit Route' }, { id: 'runner', name: 'Grid Runner' }] as h (h.id)}
-            <figure class="hack">
-              <TutorialDemo game={h.id as 'crack' | 'cascade' | 'route' | 'runner'} />
-              <figcaption>{h.name}</figcaption>
-            </figure>
-          {/each}
-        </div>
-      </div>
-      <div class="sys">
-        <h3 class="sys-title"><span aria-hidden="true">💀</span> Exploits</h3>
-        <p class="sys-body">
-          Won from breaches. Unlike upgrades, an exploit changes a rule of the run instead of a
-          number. You can carry three at a time.
-        </p>
-      </div>
-      <div class="sys">
-        <h3 class="sys-title"><span aria-hidden="true">📖</span> Evolutions</h3>
-        <p class="sys-body">
-          Max a weapon, hold its partner passive, then open a chest — the pair fuses into a far
-          stronger weapon. The Evolutions screen lists every recipe.
-        </p>
-      </div>
-      <div class="sys">
-        <h3 class="sys-title"><span aria-hidden="true">☠️</span> Threat level</h3>
-        <p class="sys-body">
-          Set before a run. Higher means tougher enemies but far more XP and credits. Credits buy
-          permanent upgrades that carry into every future run.
-        </p>
-      </div>
+      {#each sections[active - 1] as [icon, title, description], i (title)}
+        <section>
+          <Icon name={icon} />
+          <div>
+            <h3>{title}</h3>
+            <p>{description}</p>
+          </div>
+        </section>
+        {#if active === 2 && i === 0}
+          <div class="hacks">
+            {#each hacks as [game, name, hint] (game)}
+              <figure>
+                <TutorialDemo {game} />
+                <figcaption><b>{name}</b>{hint}</figcaption>
+              </figure>
+            {/each}
+          </div>
+        {/if}
+      {/each}
     {/if}
   </div>
 
   {#snippet footer()}
-    <button class="ui-btn primary" onclick={close}>Got it</button>
+    <button
+      class="ui-btn primary"
+      onclick={() => {
+        playMenuClick();
+        close();
+      }}>Got it</button
+    >
   {/snippet}
 </Modal>
 
 <style>
-  .tab-body {
-    margin-top: var(--sp-4);
-    min-height: 16rem;
+  :global(.guide-dialog .panel.size-lg) {
+    max-width: 636px;
   }
-
-  .lead {
-    margin: 0 0 0.9rem;
-    padding: 0.6rem 0.75rem;
-    border-radius: var(--r-sm);
-    background: rgba(54, 230, 255, 0.08);
-    border: 1px solid rgba(54, 230, 255, 0.25);
-    font-size: var(--fs-label);
-    font-weight: 600;
-    line-height: 1.45;
-    color: var(--color-primary);
+  :global(.guide-dialog .head) {
+    padding-block: 14px;
   }
-
-  .row {
-    display: flex;
-    align-items: baseline;
-    gap: 0.85rem;
-    padding: 0.55rem 0;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-  }
-  .row:last-of-type {
-    border-bottom: none;
-  }
-  .row-key {
-    flex: 0 0 8.5rem;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.2rem;
-    font-size: var(--fs-caption);
-    font-weight: 700;
-    color: var(--color-text-main);
-  }
-  .row-val {
-    flex: 1;
-    font-size: var(--fs-caption);
-    line-height: 1.45;
-    color: var(--color-text-dim);
-  }
-  .note {
-    margin: 0.9rem 0 0;
-    font-size: var(--fs-micro);
-    line-height: 1.5;
-    color: var(--color-text-faint);
-  }
-
-  .steps {
-    margin: 0;
-    padding-left: 1.2rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.7rem;
-  }
-  .steps li {
-    font-size: var(--fs-caption);
-    line-height: 1.55;
-    color: var(--color-text-dim);
-  }
-  .steps li::marker {
-    color: var(--color-primary);
-    font-weight: 700;
-  }
-  .steps strong {
-    color: var(--color-text-main);
-  }
-
-  .sys {
-    padding: 0.7rem 0;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-  }
-  .sys:last-child {
-    border-bottom: none;
-  }
-  .sys-title {
-    margin: 0 0 0.2rem;
-    display: flex;
+  :global(.guide-dialog .ui-head) {
     align-items: center;
-    gap: 0.4rem;
-    font-size: var(--fs-label);
-    font-weight: 800;
-    color: var(--color-text-main);
   }
-  .sys-body {
-    margin: 0;
-    font-size: var(--fs-caption);
-    line-height: 1.55;
-    color: var(--color-text-dim);
-  }
-
-  /* Controls demo frame */
-  .demo-frame {
-    display: flex;
-    justify-content: center;
-    padding: 0.5rem 0 0.9rem;
-    --bcolor: var(--color-primary);
-  }
-
-  /* Four hack demos, side by side */
-  .hack-grid {
+  [role='tablist'] {
+    position: sticky;
+    top: 0;
+    z-index: 1;
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 0.6rem;
-    margin-top: 0.75rem;
-    --bcolor: var(--color-primary);
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    background: #101c31;
+    padding-inline: var(--gutter);
+    box-shadow: inset 0 -1px #293d58;
   }
-  .hack {
-    margin: 0;
-    padding: 0.5rem 0.4rem 0.4rem;
-    border-radius: var(--r-md);
-    background: var(--surface-2);
-    border: 1px solid var(--color-border);
+  [role='tab'] {
+    min-height: 48px;
+    background: none;
+    border: 0;
+    border-bottom: 3px solid transparent;
+    color: #b8cae3;
+    font: 800 14px/1 var(--font-body);
+    white-space: nowrap;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  [role='tab']:hover {
+    color: white;
+  }
+  [role='tab'][aria-selected='true'] {
+    color: #6af2ff;
+    background: linear-gradient(transparent, #1ce6ff18);
+    border-bottom-color: #44e5ff;
+  }
+  [role='tab']:focus-visible,
+  [role='tabpanel']:focus-visible {
+    outline: 2px solid #a7faff;
+    outline-offset: -3px;
+  }
+  [role='tabpanel'] {
+    color: #c1d2e9;
+    font: 500 14px/1.42 var(--font-body);
+    min-height: min(450px, 60dvh);
+    padding: 8px var(--gutter) 14px;
+    scroll-margin-top: 48px;
+  }
+  .lead,
+  section {
     display: flex;
-    flex-direction: column;
+    align-items: start;
+    gap: 13px;
+    padding-block: 11px;
+  }
+  .lead :global(svg),
+  section :global(svg) {
+    width: 20px;
+    height: 20px;
+    flex: none;
+    color: #63defb;
+  }
+  .lead {
+    color: #c6f8ff;
+    background: #10344b87;
+    border: 1px solid #28536e;
+    border-radius: 10px;
+    margin: 8px 0;
+    padding-inline: 12px;
     align-items: center;
-    gap: 0.3rem;
-  }
-  .hack :global(.stage) {
-    max-width: 6.5rem;
-  }
-  .hack figcaption {
-    font-family: var(--font-mono);
-    font-size: var(--fs-micro);
     font-weight: 700;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    color: var(--color-text-dim);
+  }
+  dl,
+  dd,
+  p,
+  h3,
+  figure {
+    margin: 0;
+  }
+  .control {
+    display: grid;
+    grid-template-columns: 92px 1fr;
+    align-items: center;
+    padding: 9px 0;
+    min-height: 41px;
+  }
+  .control + .control,
+  section + section {
+    border-top: 1px solid #31496880;
+  }
+  dt,
+  h3,
+  b {
+    color: #f2f6ff;
+    font-weight: 800;
+  }
+  kbd {
+    font: 800 13px/1.3 var(--font-mono);
+    color: #dfebff;
+    border-radius: 5px;
+    padding: 3px 7px;
+    background: #142640;
+    box-shadow:
+      inset 0 0 0 1px #3c5476,
+      0 2px #020713;
+  }
+  h3 {
+    font-size: 15px;
+    line-height: 1.3;
+    margin-bottom: 3px;
+  }
+  .hacks {
+    --bcolor: #50e4ff;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 7px;
+    padding-bottom: 4px;
+  }
+  figure {
+    min-width: 0;
+    background: #0b192f;
+    border: 1px solid #243958;
+    border-radius: 10px;
+    padding: 8px 4px;
     text-align: center;
+    font-size: 12px;
   }
-
-  @media (min-width: 641px) {
-    .hack-grid {
-      grid-template-columns: repeat(4, 1fr);
+  figure :global(.stage) {
+    max-width: 96px;
+  }
+  figure :global(.route .conduit) {
+    width: 22px;
+    height: 22px;
+  }
+  b {
+    display: block;
+    font-size: 13px;
+  }
+  @media (max-width: 530px) {
+    .hacks {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    [role='tablist'] {
+      padding-inline: 6px;
+    }
+    [role='tab'] {
+      font-size: 13px;
+      padding: 0;
+    }
+    [role='tabpanel'] {
+      font-size: 13px;
+    }
+    .lead,
+    section {
+      gap: 9px;
+    }
+    .control {
+      grid-template-columns: 84px 1fr;
     }
   }
-
-  @media (max-width: 400px) {
-    .row {
-      flex-direction: column;
-      gap: 0.25rem;
+  @media (max-width: 380px) {
+    [role='tablist'] {
+      grid-template-columns: 1.09fr 1fr 1.08fr 0.82fr 1.08fr;
+      padding-inline: 2px;
     }
-    .row-key {
-      flex: none;
+    [role='tab'] {
+      font-size: 12px;
+      letter-spacing: -0.015em;
+    }
+  }
+  @media (max-height: 520px) and (orientation: landscape) {
+    :global(.guide-dialog .head) {
+      padding-block: 3px;
+    }
+    :global(.guide-dialog .ui-title) {
+      font-size: 19px;
+    }
+    :global(.guide-dialog .grab),
+    :global(.guide-dialog .foot) {
+      display: none;
+    }
+    [role='tabpanel'] {
+      font-size: 13px;
+      padding-block: 4px max(8px, var(--safe-bottom));
+    }
+    [role='tab'] {
+      min-height: 44px;
+    }
+    .control {
+      padding-block: 6px;
+      min-height: 34px;
     }
   }
 </style>

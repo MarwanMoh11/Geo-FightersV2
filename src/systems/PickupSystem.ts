@@ -1,5 +1,7 @@
+import { pickupArt } from './lootArt';
 import * as THREE from 'three';
-import { world } from '../core/world';
+import { creditDamage } from './CombatPlayers';
+import { world, type Entity } from '../core/world';
 import { uiState, announce } from '../core/UIState.svelte.ts';
 import { playCollect, playLevelUp } from '../core/audio';
 import { haptics } from '../core/haptics';
@@ -7,6 +9,7 @@ import { handleEnemyDeath } from './CollisionSystem';
 
 const PICKUP_RADIUS = 1.7;
 const BOMB_RADIUS = 26;
+const bombRing = new THREE.RingGeometry(0.18, 0.2, 32);
 const BOMB_DAMAGE = 60;
 
 interface PickupStyle {
@@ -33,6 +36,7 @@ function isHostOrSolo(): boolean {
 }
 
 /** Ids seen this frame — reused so the orphan sweep below costs no GC. */
+const collectors: Entity[] = [];
 const _liveIds = new Set<number>();
 
 export function PickupSystem(scene: THREE.Scene): void {
@@ -43,34 +47,44 @@ export function PickupSystem(scene: THREE.Scene): void {
   // snapshot while the host still considered it uncollected.
   const collects = isHostOrSolo();
   _liveIds.clear();
+  collectors.length = 0;
+  if (collects && world.count('isPickup'))
+    for (const p of world.with('isPlayer', 'health')) {
+      if (!p.away && (p.health?.current ?? 0) > 0) collectors.push(p);
+    }
 
-  for (const pickup of [...world.with('isPickup', 'position')]) {
+  for (const pickup of world.with('isPickup', 'position')) {
     const id = pickup.id as number;
     _liveIds.add(id);
     let mesh = pickupMeshes.get(id);
     if (!mesh) {
-      mesh = buildPickupMesh(scene, pickup.pickupType ?? 'medkit');
+      mesh = pickupArt(pickup.pickupType ?? 'medkit');
       pickupMeshes.set(id, mesh);
     }
     // The mesh may be parented to a scene that has since been torn down (a
     // breach dive swaps the whole scene out and disposes it). Re-adopt it.
     if (mesh.parent !== scene) scene.add(mesh);
     mesh.position.set(pickup.position.x, 0.9 + Math.sin(now * 3 + id) * 0.15, pickup.position.z);
-    mesh.rotation.y = now * 1.5;
+    mesh.rotation.y = Math.sin(now * 1.5 + id) * 0.14;
 
     if (!collects) continue;
 
-    for (const p of world.with('isPlayer', 'position', 'health')) {
-      if (!p.health || p.health.current <= 0) continue;
-      const dx = p.position.x - pickup.position.x;
-      const dz = p.position.z - pickup.position.z;
-      if (dx * dx + dz * dz < PICKUP_RADIUS * PICKUP_RADIUS) {
-        applyPickup(pickup.pickupType ?? 'medkit', p, scene);
-        removePickupMesh(id);
-        _liveIds.delete(id);
-        world.remove(pickup);
-        break;
+    let closest: Entity | undefined,
+      nearest = PICKUP_RADIUS * PICKUP_RADIUS;
+    for (const p of collectors) {
+      const dx = p.position.x - pickup.position.x,
+        dz = p.position.z - pickup.position.z;
+      const d = dx * dx + dz * dz;
+      if (d < nearest) {
+        nearest = d;
+        closest = p;
       }
+    }
+    if (closest) {
+      applyPickup(pickup.pickupType ?? 'medkit', closest, scene);
+      removePickupMesh(id);
+      _liveIds.delete(id);
+      world.remove(pickup);
     }
   }
 
@@ -103,7 +117,7 @@ export function removePickupMesh(id: number): void {
  * counter). Applying the second half here would have credited the host — a
  * joiner picking up a skeleton key literally handed it to the host instead.
  */
-function applyPickup(type: string, player: any, scene: THREE.Scene): void {
+function applyPickup(type: string, player: Entity, scene: THREE.Scene): void {
   const style = PICKUP_STYLES[type] ?? PICKUP_STYLES.medkit;
 
   // --- world effects: host-authoritative, replicated by the normal sync ---
@@ -122,14 +136,16 @@ function applyPickup(type: string, player: any, scene: THREE.Scene): void {
       // iterator, so the fragments spawned inside the blast were being deleted
       // by the same blast on the frame they appeared.
       for (const enemy of [...world.with('isEnemy', 'position', 'health')]) {
-        if (!enemy.health) continue;
+        if (!enemy.health || enemy.isICE || enemy.health.current <= 0) continue;
         const dx = enemy.position.x - playerPos.x;
         const dz = enemy.position.z - playerPos.z;
         if (dx * dx + dz * dz > BOMB_RADIUS * BOMB_RADIUS) continue;
+        creditDamage(player, Math.min(enemy.health.current, BOMB_DAMAGE));
         enemy.health.current -= BOMB_DAMAGE;
         enemy.stunTimer = 1.5;
         enemy.hitFlashTimer = 0.15;
-        if (enemy.health.current <= 0) handleEnemyDeath(enemy, scene);
+        if (enemy.health.current <= 0 && !enemy.isBoss)
+          handleEnemyDeath(enemy, scene, undefined, style.color, player.connectionId);
       }
       break;
     }
@@ -138,6 +154,8 @@ function applyPickup(type: string, player: any, scene: THREE.Scene): void {
   }
 
   // --- personal effects: they belong to the collector, wherever they are ---
+  if (type === 'magnet') player.magnetTimer = 10;
+  if (type === 'key') player.keysHeld = (player.keysHeld ?? 0) + 1;
   if (player.isLocalPlayer) {
     applyPickupLocal(type, scene);
   } else if (player.connectionId) {
@@ -189,7 +207,7 @@ function spawnBombRing(scene: THREE.Scene, at: THREE.Vector3, color: number): vo
     opacity: 0.8,
     side: THREE.DoubleSide,
   });
-  const ring = new THREE.Mesh(new THREE.RingGeometry(0.18, 0.2, 32), ringMat);
+  const ring = new THREE.Mesh(bombRing, ringMat);
   ring.rotation.x = -Math.PI / 2;
   ring.position.set(at.x, 0.3, at.z);
   scene.add(ring);
@@ -208,37 +226,6 @@ function spawnBombRing(scene: THREE.Scene, at: THREE.Vector3, color: number): vo
 let notifyPickup: (connId: string, type: string) => void = () => {};
 export function bindPickupNet(fn: (connId: string, type: string) => void): void {
   notifyPickup = fn;
-}
-
-function buildPickupMesh(scene: THREE.Scene, type: string): THREE.Group {
-  const style = PICKUP_STYLES[type] ?? PICKUP_STYLES.medkit;
-  const group = new THREE.Group();
-  const core = new THREE.Mesh(
-    new THREE.OctahedronGeometry(0.4),
-    new THREE.MeshStandardMaterial({
-      color: style.color,
-      roughness: 0.2,
-      metalness: 0.8,
-      emissive: style.color,
-      emissiveIntensity: 0.5,
-    }),
-  );
-  core.position.y = 0.6;
-  group.add(core);
-  const halo = new THREE.Mesh(
-    new THREE.RingGeometry(0.9, 1.05, 24),
-    new THREE.MeshBasicMaterial({
-      color: style.color,
-      transparent: true,
-      opacity: 0.5,
-      side: THREE.DoubleSide,
-    }),
-  );
-  halo.rotation.x = -Math.PI / 2;
-  halo.position.y = -0.6;
-  group.add(halo);
-  scene.add(group);
-  return group;
 }
 
 /** Clean up on restart. */

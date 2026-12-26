@@ -1,5 +1,7 @@
 # GeoFighters — Launch & Monetization Master Plan
 
+> Historical planning document. See the [release guide](RELEASE.md) for the current build and deployment procedure.
+
 **Goal:** ship GeoFighters as a revenue-generating, multiplatform game — web game
 portals + PWA first (fastest money), then Google Play and the App Store — while
 keeping solo and co-op play smooth on everything from a flagship phone to a

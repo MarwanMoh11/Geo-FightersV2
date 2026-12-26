@@ -1,703 +1,430 @@
-// --- DIVE SCENES ---
-// One builder per BreachKind. The dive sub-scene is swapped in by main.ts
-// while `uiState.dive` is non-null; the arena systems are frozen, so every
-// visual the player sees inside a dive is spawned here.
-//
-// LAYOUT CONTRACT — every builder must honour this or objectives break:
-//   • ARENA_R (22) is the hard movement bound. Every scene draws a visible
-//     rim at exactly that radius: the old scenes had an 80-unit grid and a
-//     40-unit floor around a 34-unit invisible wall, so the player slid to a
-//     stop in the middle of open ground with no idea why.
-//   • The CENTRE DISC (r < 4) must stay walkable. Three verbs put a
-//     hold-the-point objective at the origin; the old bank and stash den both
-//     parked a solid landmark there and the player stood inside it.
-//   • The OBJECTIVE RING (r 6..15) must stay clear of tall geometry. Verb
-//     markers are placed across that band, and a landmark sitting on one
-//     hides it.
-//   • Landmarks therefore live at r >= 17, or float above y = 4.
-//
-// Build/teardown mirrors LevelSystem.initLevel/disposeLevel: every created
-// Object3D is tracked and disposed per-mesh on teardown.
-
+// The breach decks are spacious, walkable discs. Gameplay owns every object
+// inside the luminous boundary, including the three actual relay towers.
+// Anything purely decorative belongs on the floor or outside the rim. Even a
+// suspended object can hide the player from a top-down camera.
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { BreachKind } from '../systems/BreachSystem';
 
-/** Hard movement bound. Must match DIVE_ARENA_R in dive/DiveVerbs.ts. */
+/** Shared by the movement clamp and the containment ring. */
 export const ARENA_R = 22;
-const FLOOR_R = 27;
-const GRID_SIZE = 56;
-const GRID_DIV = 28;
-/** Landmarks sit at or beyond this radius so they never mask an objective. */
-const LANDMARK_R = 18;
+const TAU = Math.PI * 2;
+const BACKGROUND = 0x050916;
 
-// Theme palette per kind — mirrors the node colors in BreachSystem so the
-// dive sub-scene "reads" as the same building the player just jacked into.
-export const THEME: Record<
-  BreachKind,
-  {
-    bg: number;
-    fog: [number, number];
-    grid: number;
-    gridAccent: number;
-    accent: number;
-    landmark: number;
-    light: number;
-    ambient: number;
-    floor: number;
+export const THEME = {
+  depot: { accent: 0xffae3a, face: '#30212a' },
+  armory: { accent: 0xff6a3d, face: '#361d2a' },
+  bank: { accent: 0xffe454, face: '#292531' },
+  relay: { accent: 0x6afff0, face: '#0a2938' },
+  substation: { accent: 0xa2ff72, face: '#142c2a' },
+  stashden: { accent: 0xd094ff, face: '#26183d' },
+} satisfies Record<BreachKind, { accent: number; face: string }>;
+
+function ink(canvas: HTMLCanvasElement) {
+  const map = new THREE.CanvasTexture(canvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  return map;
+}
+
+/** Bake the floor in world units. Short, low-contrast traces distinguish
+ * navigation marks from the luminous objectives and red damage circles. */
+function deck(kind: BreachKind, low: boolean) {
+  const t = THEME[kind];
+  const glow = '#' + t.accent.toString(16).padStart(6, '0');
+  const canvas = document.createElement('canvas');
+  const size = low ? 768 : 1536;
+  canvas.width = canvas.height = size;
+  const c = canvas.getContext('2d')!;
+  c.translate(size / 2, size / 2);
+  c.scale(size / 64, size / 64);
+  function rect(x: number, y: number, w: number, h: number, color: string) {
+    c.fillStyle = color;
+    c.fillRect(x, y, w, h);
   }
-> = {
-  depot: {
-    bg: 0x1a1408,
-    fog: [26, 62],
-    grid: 0xffd75e,
-    gridAccent: 0x6a4a10,
-    accent: 0xffae3a,
-    landmark: 0xb67e1a,
-    light: 0xffe48a,
-    ambient: 0x4a3a1a,
-    floor: 0x1c1208,
-  },
-  armory: {
-    bg: 0x1a0a06,
-    fog: [26, 60],
-    grid: 0xff5a1a,
-    gridAccent: 0x4a1206,
-    accent: 0xff6a3d,
-    landmark: 0x6a1a0a,
-    light: 0xff7a3a,
-    ambient: 0x4a1a0a,
-    floor: 0x1a0806,
-  },
-  bank: {
-    bg: 0x1a1404,
-    fog: [26, 62],
-    grid: 0xffcc33,
-    gridAccent: 0x6a520a,
-    accent: 0xfff04a,
-    landmark: 0x8a6a10,
-    light: 0xfff0a0,
-    ambient: 0x4a3a0a,
-    floor: 0x1a1404,
-  },
-  relay: {
-    bg: 0x041a1a,
-    fog: [26, 60],
-    grid: 0x36e6ff,
-    gridAccent: 0x0a4a5a,
-    accent: 0x6afff0,
-    landmark: 0x0a6a7a,
-    light: 0x66ddff,
-    ambient: 0x0a3a4a,
-    floor: 0x06161a,
-  },
-  substation: {
-    bg: 0x061a04,
-    fog: [26, 60],
-    grid: 0x9dff57,
-    gridAccent: 0x1a4a0a,
-    accent: 0xc4ff7a,
-    landmark: 0x3a6a1a,
-    light: 0x9dff7a,
-    ambient: 0x1a3a0a,
-    floor: 0x0a1a04,
-  },
-  stashden: {
-    bg: 0x14081a,
-    fog: [18, 48],
-    grid: 0xc46bff,
-    gridAccent: 0x4a1a6a,
-    accent: 0xe0a0ff,
-    landmark: 0x5a1a7a,
-    light: 0xd0a0ff,
-    ambient: 0x3a1a4a,
-    floor: 0x100614,
-  },
-};
-
-// ---------------------------------------------------------------------------
-// Shared utilities
-// ---------------------------------------------------------------------------
-
-interface SceneBundle {
-  scene: THREE.Scene;
-  meshes: THREE.Object3D[];
-}
-
-/** Per-object animation, ticked by `tickDiveScene`. */
-interface Motion {
-  spinY?: number;
-  spinX?: number;
-  bob?: number;
-  bobSpeed?: number;
-  baseY?: number;
-  phase?: number;
-}
-
-function baseScene(bg: number, fogColor: number, fogNear: number, fogFar: number): SceneBundle {
-  const scene = new THREE.Scene();
-  scene.background = new THREE.Color(bg);
-  scene.fog = new THREE.Fog(fogColor, fogNear, fogFar);
-  return { scene, meshes: [] };
-}
-
-function push<T extends THREE.Object3D>(bundle: SceneBundle, obj: T, motion?: Motion): T {
-  if (motion) {
-    obj.userData.motion = { ...motion, baseY: obj.position.y, phase: Math.random() * 6.28 };
+  function stroke(color: string, w: number) {
+    c.strokeStyle = color;
+    c.lineWidth = w;
+    c.stroke();
   }
-  bundle.scene.add(obj);
-  bundle.meshes.push(obj);
-  return obj;
-}
+  function line(color: string, w: number, ...pts: number[]) {
+    c.beginPath();
+    c.moveTo(pts[0], pts[1]);
+    for (let i = 2; i < pts.length; i += 2) c.lineTo(pts[i], pts[i + 1]);
+    stroke(color, w);
+  }
+  function arc(radius: number, w: number, color: string, a = 0, b = TAU) {
+    c.beginPath();
+    c.arc(0, 0, radius, a, b);
+    stroke(color, w);
+  }
 
-function basic(color: number, opacity: number, wireframe = false, additive = false) {
-  return new THREE.MeshBasicMaterial({
-    color,
-    wireframe,
-    transparent: true,
-    opacity,
-    depthWrite: false,
-    ...(additive ? { blending: THREE.AdditiveBlending } : {}),
-  });
-}
+  // Radial falloff into the void beyond the edge. Emission is baked in,
+  // because a dive renders directly even on the highest quality preset.
+  const face = c.createRadialGradient(0, 0, 0, 0, 0, 31);
+  face.addColorStop(0, '#121c31');
+  face.addColorStop(0.45, '#0b1326');
+  face.addColorStop(0.7, t.face);
+  face.addColorStop(0.72, '#0c1020');
+  face.addColorStop(0.87, '#10172e');
+  face.addColorStop(1, '#050916');
+  c.fillStyle = face;
+  c.fillRect(-32, -32, 64, 64);
+  arc(26, 4.1, '#0d1022');
+  arc(23.72, 0.1, '#40465d');
+  arc(25.85, 0.09, glow + '64');
+  arc(28, 0.2, '#1a223a');
+  c.save();
+  c.beginPath();
+  c.arc(0, 0, ARENA_R, 0, TAU);
+  c.clip();
+  // Square registration marks on an angled data grid.
+  c.rotate(kind === 'stashden' ? Math.PI / 4 : Math.PI / 12);
+  for (let i = -21; i <= 21; i += 3) {
+    line('#33405d69', 0.055, i, -22, i, 22);
+    line('#33405d69', 0.055, -22, i, 22, i);
+    for (let j = -21; j <= 21; j += 3) {
+      if ((i + j) % 6 === 0) rect(i - 0.075, j - 0.075, 0.15, 0.15, glow + '45');
+    }
+  }
+  c.restore();
 
-/**
- * Floor, grid, and — the important part — a VISIBLE boundary at exactly the
- * radius the player's movement is clamped to, plus rim pylons so the wall
- * reads in 3D and not just as a floor decal.
- */
-function arenaShell(bundle: SceneBundle, t: (typeof THEME)[BreachKind]): void {
-  const floorMesh = new THREE.Mesh(
-    new THREE.CircleGeometry(FLOOR_R, 64),
-    new THREE.MeshBasicMaterial({ color: t.floor, side: THREE.DoubleSide }),
-  );
-  floorMesh.rotation.x = -Math.PI / 2;
-  floorMesh.position.y = -0.02;
-  push(bundle, floorMesh);
-
-  const g = new THREE.GridHelper(GRID_SIZE, GRID_DIV, t.grid, t.gridAccent);
-  const gm = g.material as THREE.Material | THREE.Material[];
-  const apply = (m: THREE.Material) => {
-    m.transparent = true;
-    m.opacity = 0.4;
-  };
-  if (Array.isArray(gm)) gm.forEach(apply);
-  else if (gm) apply(gm);
-  push(bundle, g);
-
-  // Containment ring — the exact line the player cannot cross.
-  const rim = new THREE.Mesh(
-    new THREE.RingGeometry(ARENA_R - 0.22, ARENA_R + 0.22, 128),
-    basic(t.accent, 0.85, false, true),
-  );
-  rim.rotation.x = -Math.PI / 2;
-  rim.position.y = 0.03;
-  rim.renderOrder = 4;
-  push(bundle, rim);
-
-  // Soft inner glow so the edge fades in before you hit it.
-  const halo = new THREE.Mesh(
-    new THREE.RingGeometry(ARENA_R - 2.6, ARENA_R - 0.2, 96),
-    basic(t.accent, 0.13, false, true),
-  );
-  halo.rotation.x = -Math.PI / 2;
-  halo.position.y = 0.02;
-  halo.renderOrder = 3;
-  push(bundle, halo);
-
-  // Rim pylons: 24 thin columns standing on the boundary.
-  const pylonGeo = new THREE.BoxGeometry(0.22, 5.5, 0.22);
-  const pylonMat = basic(t.accent, 0.42, false, true);
   for (let i = 0; i < 24; i++) {
-    const a = (i / 24) * Math.PI * 2;
-    const p = new THREE.Mesh(pylonGeo, pylonMat);
-    p.position.set(Math.cos(a) * ARENA_R, 2.75, Math.sin(a) * ARENA_R);
-    push(bundle, p);
-  }
-}
-
-function lights(bundle: SceneBundle, lightColor: number, ambientColor: number): void {
-  const point = new THREE.PointLight(lightColor, 90, 60, 2);
-  point.position.set(0, 14, 0);
-  push(bundle, point);
-  push(bundle, new THREE.AmbientLight(ambientColor, 0.65));
-}
-
-/** Place `n` copies of `build` evenly around a ring at `radius`. */
-function aroundRing(
-  n: number,
-  radius: number,
-  build: (x: number, z: number, angle: number, i: number) => void,
-  phase = 0,
-): void {
-  for (let i = 0; i < n; i++) {
-    const a = phase + (i / n) * Math.PI * 2;
-    build(Math.cos(a) * radius, Math.sin(a) * radius, a, i);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// DEPOT — industrial drop yard. Airdrops land in the open middle, so the
-// centre and the objective ring are deliberately bare; all mass is on the rim.
-// ---------------------------------------------------------------------------
-
-function buildDepotScene(): SceneBundle {
-  const t = THEME.depot;
-  const bundle = baseScene(t.bg, t.bg, t.fog[0], t.fog[1]);
-  arenaShell(bundle, t);
-
-  const crateWire = basic(t.landmark, 0.7, true);
-  const crateSolid = basic(0x3a2a0a, 0.5);
-  // Stacked crate walls hugging the rim.
-  aroundRing(10, LANDMARK_R + 1.5, (x, z, a, i) => {
-    const h = 1 + (i % 3);
-    for (let k = 0; k < h; k++) {
-      const size = 1.5;
-      const geoBox = new THREE.BoxGeometry(size, size, size);
-      const w = new THREE.Mesh(geoBox, crateWire);
-      w.position.set(x, size / 2 + k * size, z);
-      w.rotation.y = a;
-      push(bundle, w);
-      const s = new THREE.Mesh(geoBox, crateSolid);
-      s.position.copy(w.position);
-      s.rotation.y = a;
-      push(bundle, s);
+    c.save();
+    c.rotate((i * TAU) / 24);
+    const strong = i % 3 === 0;
+    // Riveted trim, brackets and inlaid approach arrows just inside the rim.
+    arc(20.8, 1.42, '#080f22b4', -0.123, 0.123);
+    arc(20.03, 0.065, glow + '56', -0.119, 0.119);
+    arc(21.48, 0.06, '#8f9bb872', -0.125, 0.125);
+    for (const y of [-2.15, 2.15]) rect(20.54, y - 0.08, 0.16, 0.16, '#79859a96');
+    if (strong) {
+      for (const off of [-0.27, 0.27])
+        line(glow + '8e', 0.15, 21.02 + off, -0.64, 20.51 + off, 0, 21.02 + off, 0.64);
+      for (const s of [-1, 1]) {
+        const r = i % 2 === 0 ? 12 : 15;
+        line(glow + '35', 0.08, 19.96, s * 0.85, r + 2, s * 0.85, r, s * 2.85, r - 3, s * 2.85);
+        rect(r - 3.1, s * 2.85 - 0.11, 0.22, 0.22, glow + '63');
+      }
+    } else {
+      for (let j = -3; j <= 3; j++)
+        line('#42496197', 0.095, 20.44, j * 0.31, 21.04, j * 0.31 + 0.19);
     }
-  });
+    arc(23.08, 0.76, '#1d2841', -0.123, 0.123);
+    arc(23.04, 0.09, glow + 'ac', -0.086, 0.086);
+    line('#252e46', 0.14, 23.5, 0, 29, 0, 30.2, 1.2);
+    line(glow + '47', 0.09, 26.4, 0, 28.95, 0);
+    c.restore();
+  }
 
-  // Four cargo cranes at the corners of the rim, arms rotating overhead.
-  const armMat = basic(t.landmark, 0.6, true);
-  const bandMat = basic(t.accent, 0.8, false, true);
-  aroundRing(
-    4,
-    LANDMARK_R,
-    (x, z) => {
-      const mast = new THREE.Mesh(new THREE.BoxGeometry(1.1, 11, 1.1), armMat);
-      mast.position.set(x, 5.5, z);
-      push(bundle, mast);
-      const arm = new THREE.Group();
-      const beam = new THREE.Mesh(new THREE.BoxGeometry(9, 0.3, 0.3), bandMat);
-      beam.position.x = 3;
-      arm.add(beam);
-      arm.position.set(x, 10.5, z);
-      push(bundle, arm, { spinY: 0.22 });
-    },
-    Math.PI / 4,
+  // The centre plate sits under the live hold meter. Each station has a
+  // different routing pattern, keyed to the actual objective layout.
+  const spokes = { armory: 8, depot: 4, bank: 12, relay: 3, substation: 6, stashden: 5 }[kind];
+  for (let i = 0; i < spokes; i++) {
+    c.save();
+    c.rotate(Math.PI / 2 + (i * TAU) / spokes);
+    const long = kind === 'relay' || kind === 'armory' || kind === 'substation';
+    const length = long ? 12.9 : kind === 'bank' ? 7.6 : 9;
+    line('#050b1e9e', 0.66, 3.6, 0, length, 0);
+    line(glow + '42', 0.09, 3.6, 0, length, 0);
+    line('#414b688c', 0.08, 3.65, 0.34, length + 0.64, 0.34);
+    arc(4.2, 0.11, glow + '72', -0.14, 0.14);
+    if (kind === 'relay') {
+      c.translate(13, 0);
+      arc(2.67, 0.72, '#050e22');
+      for (let k = 0; k < 8; k++) {
+        const a = (k * TAU) / 8;
+        arc(2.64, 0.14, glow + '87', a + 0.08, a + 0.51);
+      }
+    } else if (kind === 'depot' || kind === 'armory') {
+      for (const x of [5.9, 6.4]) line(glow + '55', 0.13, x - 0.34, -0.58, x, 0.0, x - 0.34, 0.58);
+    }
+    c.restore();
+  }
+  if (kind === 'bank') for (const r of [7.7, 10.9, 14.1]) arc(r, 0.07, glow + '39');
+  if (kind === 'stashden') {
+    for (let i = 0; i < 5; i++) {
+      const a = (TAU * i) / 5;
+      line(
+        glow + '40',
+        0.09,
+        -Math.sin(a) * 9,
+        Math.cos(a) * 9,
+        -Math.sin(a + TAU * 0.4) * 9,
+        Math.cos(a + TAU * 0.4) * 9,
+      );
+    }
+  }
+  arc(1.85, 3.7, '#0a1021');
+  arc(3.66, 0.1, '#434863');
+  arc(3.43, 0.15, glow + '53');
+  for (let i = 0; i < 32; i++) {
+    const a = (i * TAU) / 32;
+    arc(3.11, i % 4 === 0 ? 0.43 : 0.17, glow + '76', a, a + 0.065);
+  }
+  if (kind === 'substation') line(glow + '8e', 0.24, 0.5, -1.6, -0.73, 0, 0.7, 0, -0.5, 1.6);
+  else {
+    c.rotate(Math.PI / 4);
+    for (const r of [0.83, 1.14]) {
+      c.beginPath();
+      c.rect(-r, -r, r * 2, r * 2);
+      stroke(glow + '46', 0.085);
+    }
+  }
+
+  // The thick line is the hard movement bound. Finish with a low-contrast
+  // halo so thin panels never turn into a second apparent boundary.
+  for (const [w, a] of [
+    [2.1, '0e'],
+    [1.1, '1b'],
+    [0.57, '38'],
+    [0.19, 'fa'],
+  ] as const)
+    arc(ARENA_R, w, glow + a);
+  const floor = new THREE.Mesh(
+    new THREE.PlaneGeometry(64, 64),
+    new THREE.MeshBasicMaterial({ map: ink(canvas), toneMapped: false }),
   );
+  floor.name = 'dive-deck';
+  floor.rotation.x = -Math.PI / 2;
+  floor.position.y = -0.02;
+  return floor;
+}
 
-  // Drop-zone halo: a wide faint ring marking where airdrops land.
-  const dz = new THREE.Mesh(
-    new THREE.RingGeometry(5.6, 15.4, 72),
-    basic(t.accent, 0.06, false, true),
+/** Batch a small model with baked face lighting. One draw per moving part
+ * regardless of how many plates or illuminated strips form its silhouette. */
+export function assembly(tint: number) {
+  const parts: THREE.BufferGeometry[] = [];
+  function part(
+    g: THREE.BufferGeometry,
+    x: number,
+    y: number,
+    z: number,
+    color: THREE.ColorRepresentation,
+    angle = 0,
+  ) {
+    g.translate(x, y, z);
+    if (angle) g.rotateY(angle);
+    const normal = g.getAttribute('normal');
+    const base = new THREE.Color(color);
+    const rgb = [];
+    for (let i = 0; i < normal.count; i++) {
+      const k =
+        color === tint
+          ? 1
+          : 0.54 + 0.46 * normal.getY(i) - 0.25 * normal.getX(i) + 0.15 * normal.getZ(i);
+      rgb.push(base.r * k, base.g * k, base.b * k);
+    }
+    g.setAttribute('color', new THREE.Float32BufferAttribute(rgb, 3));
+    g.deleteAttribute('uv');
+    g.deleteAttribute('normal');
+    parts.push(g);
+  }
+  function box(
+    x: number,
+    y: number,
+    z: number,
+    w: number,
+    h: number,
+    d: number,
+    color: THREE.ColorRepresentation,
+    a = 0,
+  ) {
+    part(new THREE.BoxGeometry(w, h, d), x, y, z, color, a);
+  }
+  function drum(
+    x: number,
+    y: number,
+    z: number,
+    r: number,
+    h: number,
+    color: THREE.ColorRepresentation,
+    top = r,
+  ) {
+    part(new THREE.CylinderGeometry(top, r, h, 8), x, y, z, color);
+  }
+
+  function bake() {
+    const merged = mergeGeometries(parts);
+    for (const g of parts) g.dispose();
+    return merged;
+  }
+  return { box, drum, bake };
+}
+
+/** Build one 45° segment and instance it eight times. Low housings and
+ * panels keep the edge readable even when moving along the southern wall.
+ * Per-vertex shading replaces the old forest of intersecting wireframes. */
+function rim(kind: BreachKind) {
+  const tint = THEME[kind].accent;
+  const edge = new THREE.Color(tint).lerp(new THREE.Color(0x6e88c1), 0.55).multiplyScalar(0.45);
+  const metal = 0x29344e;
+  const dark = 0x0d1428;
+  const cap = 0x5f7293;
+  const { box, drum, bake } = assembly(tint);
+  for (const a of [-Math.PI / 12, 0, Math.PI / 12]) {
+    box(0, 0.21, 23.23, 1.08, 0.42, 0.85, dark, a);
+    box(0, 0.46, 23.23, 0.84, 0.12, 0.76, edge, a);
+    box(0, 0.56, 23.08, 0.61, 0.09, 0.19, tint, a);
+  }
+  box(0, 0.22, 25.95, 5.6, 0.44, 3.43, dark);
+  box(0, 0.52, 25.95, 5.5, 0.16, 3.32, metal);
+  for (const s of [-1, 1]) {
+    box(s * 2.37, 0.81, 25.95, 0.52, 0.48, 3.6, edge);
+    box(s * 2.37, 1.1, 25.15, 0.22, 0.1, 0.95, tint);
+    box(s * 2.37, 1.1, 26.43, 0.22, 0.1, 0.47, dark);
+  }
+  if (kind === 'depot') {
+    for (const s of [-1, 1]) {
+      const y = s === -1 ? 1.8 : 2.75;
+      box(s, y / 2 + 0.3, 26, 1.86, y - 0.6, 2.31, edge);
+      box(s, y, 26, 1.55, 0.12, 1.89, metal);
+      for (const x of [-0.61, 0.61]) box(s + x, y + 0.09, 26, 0.16, 0.1, 2.3, cap);
+      box(s, y + 0.105, 25.65, 0.76, 0.12, 0.23, tint);
+    }
+  } else if (kind === 'armory') {
+    for (let i = -2; i <= 2; i++) {
+      const x = i * 0.73;
+      drum(x, 1.22, 26, 0.34, 1.24, cap);
+      drum(x, 1.91, 26, 0.34, 0.14, tint);
+      drum(x, 2.27, 26, 0.34, 0.58, edge, 0.1);
+      box(x, 0.74, 25.03, 0.37, 0.28, 0.32, edge);
+    }
+  } else if (kind === 'bank') {
+    drum(0, 0.97, 26, 1.66, 0.9, cap, 1.53);
+    drum(0, 1.47, 26, 1.35, 0.1, dark);
+    drum(0, 1.58, 26, 1.04, 0.12, edge);
+    for (const s of [-1, 1]) box(0, 1.69, 26 + s * 0.39, 1.07, 0.13, 0.23, tint);
+    box(0, 1.73, 26, 0.31, 0.2, 1.39, cap);
+  } else if (kind === 'relay') {
+    drum(0, 1.15, 26, 0.9, 1.1, cap, 0.49);
+    drum(0, 1.98, 26, 0.77, 0.55, edge, 1.74);
+    drum(0, 2.27, 26, 1.53, 0.09, dark);
+    drum(0, 2.33, 26, 1.22, 0.1, tint);
+    drum(0, 2.4, 26, 1.09, 0.1, metal);
+    drum(0, 2.92, 26, 0.32, 1.04, cap, 0.11);
+    drum(0, 3.5, 26, 0.22, 0.24, tint);
+  } else if (kind === 'substation') {
+    for (const x of [-1.19, 1.19]) {
+      drum(x, 1.45, 26, 0.66, 1.65, edge);
+      drum(x, 2.31, 26, 0.5, 0.21, tint);
+    }
+    for (let i = -2; i <= 2; i++) box(0, 1.44, 26 + i * 0.45, 1.08, 1.71, 0.23, cap);
+  } else {
+    drum(0, 0.79, 26, 1.66, 0.39, edge);
+    drum(0, 1.02, 26, 1.44, 0.14, dark);
+    for (const x of [-1, 0, 1]) {
+      const r = x === 0 ? 0.73 : 0.38;
+      drum(x, 1.1 + r * 0.7, 26, 0, r * 1.4, edge, r);
+      drum(x, 1.1 + r * 2.2, 26, r, r * 1.6, tint, 0);
+    }
+  }
+  const geometry = bake();
+  const bank = new THREE.InstancedMesh(
+    geometry,
+    new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false }),
+    8,
   );
-  dz.rotation.x = -Math.PI / 2;
-  dz.position.y = 0.01;
-  dz.renderOrder = 2;
-  push(bundle, dz);
-
-  lights(bundle, t.light, t.ambient);
-  return bundle;
+  bank.name = 'dive-rim';
+  const matrix = new THREE.Matrix4();
+  for (let i = 0; i < 8; i++) bank.setMatrixAt(i, matrix.makeRotationY((i * TAU) / 8));
+  return bank;
 }
 
-// ---------------------------------------------------------------------------
-// ARMORY — arsenal bunker. Racks line the rim; the floor is a clean firing
-// range so the crate sweep and the exit run are both legible.
-// ---------------------------------------------------------------------------
-
-function buildArmoryScene(): SceneBundle {
-  const t = THEME.armory;
-  const bundle = baseScene(t.bg, t.bg, t.fog[0], t.fog[1]);
-  arenaShell(bundle, t);
-
-  const pillarMat = basic(t.landmark, 0.65, true);
-  const crossMat = basic(t.accent, 0.7, false, true);
-  // 14 weapon racks around the rim.
-  aroundRing(14, LANDMARK_R, (x, z, a) => {
-    const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.55, 7, 0.55), pillarMat);
-    pillar.position.set(x, 3.5, z);
-    push(bundle, pillar);
-    for (let k = 0; k < 4; k++) {
-      const cross = new THREE.Mesh(new THREE.BoxGeometry(2, 0.14, 0.14), crossMat);
-      cross.position.set(x, 1.1 + k * 1.55, z);
-      cross.rotation.y = a;
-      push(bundle, cross);
-    }
-  });
-
-  // Blast-door frame arch, purely to give the space a "front".
-  const archMat = basic(t.landmark, 0.5, true);
-  for (const side of [-1, 1]) {
-    const post = new THREE.Mesh(new THREE.BoxGeometry(0.8, 9, 0.8), archMat);
-    post.position.set(side * 4, 4.5, -LANDMARK_R - 1);
-    push(bundle, post);
+function locator() {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 128;
+  const c = canvas.getContext('2d')!;
+  const shade = c.createRadialGradient(64, 64, 14, 64, 64, 64);
+  shade.addColorStop(0, '#020714e0');
+  shade.addColorStop(0.6, '#040a1790');
+  shade.addColorStop(1, '#040a1700');
+  c.fillStyle = shade;
+  c.fillRect(0, 0, 128, 128);
+  for (let i = 0; i < 4; i++) {
+    const a = (i * TAU) / 4 + TAU / 8;
+    c.beginPath();
+    c.arc(64, 64, 48, a - 0.31, a + 0.31);
+    c.lineWidth = 8;
+    c.strokeStyle = '#030b1d';
+    c.stroke();
+    c.lineWidth = 4;
+    c.strokeStyle = '#76f6ff';
+    c.stroke();
   }
-  const lintel = new THREE.Mesh(new THREE.BoxGeometry(9.6, 0.8, 0.8), archMat);
-  lintel.position.set(0, 9, -LANDMARK_R - 1);
-  push(bundle, lintel);
-
-  // Hazard chevrons on the floor, well outside the objective band.
-  const chevMat = basic(t.accent, 0.16, false, true);
-  aroundRing(28, ARENA_R - 2.4, (x, z, a) => {
-    const c = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 0.5), chevMat);
-    c.rotation.x = -Math.PI / 2;
-    c.rotation.z = -a;
-    c.position.set(x, 0.02, z);
-    c.renderOrder = 3;
-    push(bundle, c);
-  });
-
-  lights(bundle, t.light, t.ambient);
-  return bundle;
-}
-
-// ---------------------------------------------------------------------------
-// BANK — data vault. The extraction pad is the centre, so the data core is
-// SUSPENDED above it: the landmark reads from anywhere and the pad floor
-// stays walkable. (It used to be a solid pedestal the player stood inside.)
-// ---------------------------------------------------------------------------
-
-function buildBankScene(): SceneBundle {
-  const t = THEME.bank;
-  const bundle = baseScene(t.bg, t.bg, t.fog[0], t.fog[1]);
-  arenaShell(bundle, t);
-
-  // Suspended core, high above the extraction pad.
-  const coreWire = basic(t.landmark, 0.85, true);
-  const coreFill = basic(t.accent, 0.3);
-  const core = new THREE.Group();
-  const coreGeo = new THREE.CylinderGeometry(1.6, 2.0, 3.4, 6);
-  core.add(new THREE.Mesh(coreGeo, coreWire), new THREE.Mesh(coreGeo, coreFill));
-  core.position.set(0, 8.5, 0);
-  push(bundle, core, { spinY: 0.5, bob: 0.35, bobSpeed: 0.8 });
-
-  const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.9, 0), basic(t.accent, 0.95, true));
-  crystal.position.set(0, 12.4, 0);
-  push(bundle, crystal, { spinY: -1.1, spinX: 0.5, bob: 0.5, bobSpeed: 1.2 });
-
-  // Download beam from the core down to the pad — reads as "the data is here".
-  const beam = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.5, 2.4, 7, 16, 1, true),
-    basic(t.accent, 0.1, false, true),
+  const pilot = new THREE.Mesh(
+    new THREE.PlaneGeometry(3.65, 3.65),
+    new THREE.MeshBasicMaterial({
+      map: ink(canvas),
+      transparent: true,
+      depthWrite: false,
+      toneMapped: false,
+    }),
   );
-  beam.position.set(0, 4.2, 0);
-  push(bundle, beam);
-
-  // Vault deposit boxes: a wall of small cells around the rim.
-  const cellMat = basic(t.landmark, 0.55, true);
-  aroundRing(20, LANDMARK_R + 1, (x, z, a) => {
-    for (let k = 0; k < 3; k++) {
-      const cell = new THREE.Mesh(new THREE.BoxGeometry(1.7, 1.5, 0.8), cellMat);
-      cell.position.set(x, 0.85 + k * 1.6, z);
-      cell.rotation.y = a;
-      push(bundle, cell);
-    }
-  });
-
-  // Concentric gold rings — floor decals only, never in the way.
-  for (const r of [6, 10, 14]) {
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(r - 0.07, r, 80),
-      basic(t.accent, 0.22, false, true),
-    );
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.y = 0.01;
-    ring.renderOrder = 3;
-    push(bundle, ring);
-  }
-
-  lights(bundle, t.light, t.ambient);
-  return bundle;
+  pilot.name = 'dive-pilot';
+  pilot.rotation.x = -Math.PI / 2;
+  pilot.renderOrder = 9;
+  return pilot;
 }
 
-// ---------------------------------------------------------------------------
-// RELAY — transmission farm. The three antenna towers stand at EXACTLY the
-// uplink objective positions (r=13, 90°/210°/330°), so the landmark and the
-// objective are the same object and the map teaches itself.
-// ---------------------------------------------------------------------------
-
-/** Must match the tower placement in dive/DiveVerbs.ts `makeUplink`. */
-const RELAY_TOWER_R = 13;
-
-function buildRelayScene(): SceneBundle {
-  const t = THEME.relay;
-  const bundle = baseScene(t.bg, t.bg, t.fog[0], t.fog[1]);
-  arenaShell(bundle, t);
-
-  const latticeMat = basic(t.landmark, 0.7, true);
-  const ringMat = basic(t.accent, 0.75, false, true);
-  const towers: [number, number][] = [];
-
-  for (let i = 0; i < 3; i++) {
-    const a = Math.PI / 2 + (i * Math.PI * 2) / 3;
-    const tx = Math.cos(a) * RELAY_TOWER_R;
-    const tz = Math.sin(a) * RELAY_TOWER_R;
-    towers.push([tx, tz]);
-
-    // Lattice mast — starts at y=3 so it never blocks the tower's ground pad.
-    for (let k = 0; k < 3; k++) {
-      const r = 1.5 - k * 0.42;
-      const cone = new THREE.Mesh(new THREE.ConeGeometry(r, 2.6, 4), latticeMat);
-      cone.position.set(tx, 3 + k * 2.6 + 1.3, tz);
-      push(bundle, cone);
-    }
-    // Legs, splayed outside the pad radius.
-    for (let l = 0; l < 4; l++) {
-      const la = (l / 4) * Math.PI * 2 + Math.PI / 4;
-      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.18, 3.6, 0.18), latticeMat);
-      leg.position.set(tx + Math.cos(la) * 2.4, 1.8, tz + Math.sin(la) * 2.4);
-      leg.rotation.z = Math.cos(la) * 0.28;
-      leg.rotation.x = -Math.sin(la) * 0.28;
-      push(bundle, leg);
-    }
-    // Signal rings climbing the mast.
-    for (let r = 0; r < 3; r++) {
-      const ring = new THREE.Mesh(new THREE.TorusGeometry(1.5 - r * 0.3, 0.07, 6, 20), ringMat);
-      ring.rotation.x = Math.PI / 2;
-      ring.position.set(tx, 4.2 + r * 2.4, tz);
-      push(bundle, ring, { spinY: 1.4 + r * 0.4 });
+/** A small chevron beside the ship shows the bearing to the next objective,
+ * even if it sits beyond the screen. A dark border separates it from ICE. */
+function pointer() {
+  const geom = new THREE.BufferGeometry();
+  const points = [];
+  const colors = [];
+  for (const w of [1, 0.67]) {
+    for (const s of [-1, 1]) {
+      const rgb = w === 1 ? 0 : 1;
+      for (const [x, z] of [
+        [0, 0.42],
+        [s * 0.52, -0.33],
+        [0, -0.09],
+      ]) {
+        points.push(w * x, 0, w * z);
+        colors.push(rgb, rgb, rgb);
+      }
     }
   }
-
-  // Arcing beams between towers.
-  const beamMat = basic(t.accent, 0.4, false, true);
-  for (let i = 0; i < towers.length; i++) {
-    const [ax, az] = towers[i];
-    const [bx, bz] = towers[(i + 1) % towers.length];
-    const dx = bx - ax;
-    const dz = bz - az;
-    const peak = 9;
-    for (let s = 0; s < 4; s++) {
-      const t01 = s / 4;
-      const t02 = (s + 1) / 4;
-      const y1 = 9 + Math.sin(t01 * Math.PI) * peak;
-      const y2 = 9 + Math.sin(t02 * Math.PI) * peak;
-      const x1 = ax + dx * t01;
-      const z1 = az + dz * t01;
-      const x2 = ax + dx * t02;
-      const z2 = az + dz * t02;
-      const segLen = Math.hypot(x2 - x1, y2 - y1, z2 - z1);
-      const seg = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, segLen, 5), beamMat);
-      seg.position.set((x1 + x2) / 2, (y1 + y2) / 2, (z1 + z2) / 2);
-      seg.lookAt(x2, y2, z2);
-      seg.rotateX(Math.PI / 2);
-      push(bundle, seg);
-    }
-  }
-
-  // Dish farm on the rim.
-  const dishMat = basic(t.landmark, 0.5, true);
-  aroundRing(8, LANDMARK_R + 2, (x, z, a) => {
-    const dish = new THREE.Mesh(
-      new THREE.SphereGeometry(1.6, 12, 8, 0, Math.PI * 2, 0, 0.9),
-      dishMat,
-    );
-    dish.position.set(x, 3.4, z);
-    dish.rotation.x = -0.7;
-    dish.rotation.y = a + Math.PI;
-    push(bundle, dish, { spinY: 0.18 });
-  });
-
-  lights(bundle, t.light, t.ambient);
-  return bundle;
-}
-
-// ---------------------------------------------------------------------------
-// SUBSTATION — capacitor bank. Phase 2 holds the centre, so the capacitor
-// cage is SUSPENDED above the floor pad rather than sitting on it.
-// ---------------------------------------------------------------------------
-
-function buildSubstationScene(): SceneBundle {
-  const t = THEME.substation;
-  const bundle = baseScene(t.bg, t.bg, t.fog[0], t.fog[1]);
-  arenaShell(bundle, t);
-
-  // Suspended capacitor over the centre pad.
-  const capWire = basic(t.accent, 0.85, true);
-  const cap = new THREE.Group();
-  cap.add(new THREE.Mesh(new THREE.SphereGeometry(1.5, 14, 10), capWire));
-  for (let i = 0; i < 3; i++) {
-    const cage = new THREE.Mesh(
-      new THREE.TorusGeometry(2.1, 0.08, 6, 26),
-      basic(t.grid, 0.7, false, true),
-    );
-    cage.rotation.x = (i * Math.PI) / 3;
-    cage.rotation.y = (i * Math.PI) / 4;
-    cap.add(cage);
-  }
-  cap.position.set(0, 7.5, 0);
-  push(bundle, cap, { spinY: 0.7, bob: 0.3, bobSpeed: 1.0 });
-
-  // Discharge mast running down toward the pad but stopping well above it.
-  const mast = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.16, 0.16, 3.2, 8),
-    basic(t.landmark, 0.7),
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(points, 3));
+  geom.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  const arrow = new THREE.Mesh(
+    geom,
+    new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      forceSinglePass: true,
+      toneMapped: false,
+    }),
   );
-  mast.position.set(0, 4.4, 0);
-  push(bundle, mast);
-
-  // Transformer bank on the rim.
-  const txWire = basic(t.landmark, 0.7, true);
-  const txFill = basic(0x1a3a0a, 0.6);
-  const finMat = basic(t.accent, 0.7, false, true);
-  aroundRing(8, LANDMARK_R, (x, z, a) => {
-    const boxGeo = new THREE.BoxGeometry(2.2, 3, 2.2);
-    const w = new THREE.Mesh(boxGeo, txWire);
-    w.position.set(x, 1.5, z);
-    w.rotation.y = a;
-    push(bundle, w);
-    const f = new THREE.Mesh(boxGeo, txFill);
-    f.position.copy(w.position);
-    f.rotation.y = a;
-    push(bundle, f);
-    for (let k = 0; k < 3; k++) {
-      const fin = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.1, 0.16), finMat);
-      fin.position.set(x, 3.15 + k * 0.16, z + (k - 1) * 0.42);
-      fin.rotation.y = a;
-      push(bundle, fin);
-    }
-  });
-
-  // Overhead power lines linking the transformers.
-  const lineMat = basic(t.grid, 0.35, false, true);
-  aroundRing(8, LANDMARK_R, (x, z, a) => {
-    const nx = Math.cos(a + Math.PI / 4) * LANDMARK_R;
-    const nz = Math.sin(a + Math.PI / 4) * LANDMARK_R;
-    const len = Math.hypot(nx - x, nz - z);
-    const seg = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, len, 4), lineMat);
-    seg.position.set((x + nx) / 2, 3.4, (z + nz) / 2);
-    seg.lookAt(nx, 3.4, nz);
-    seg.rotateX(Math.PI / 2);
-    push(bundle, seg);
-  });
-
-  lights(bundle, t.light, t.ambient);
-  return bundle;
+  arrow.renderOrder = 10;
+  arrow.name = 'dive-bearing';
+  return arrow;
 }
 
-// ---------------------------------------------------------------------------
-// STASH DEN — smuggler's den. The altar interaction is at the origin, so the
-// physical altar HANGS above it; the floor beneath stays walkable.
-// ---------------------------------------------------------------------------
-
-function buildStashdenScene(): SceneBundle {
-  const t = THEME.stashden;
-  // Tighter fog for the smoke-haze feel, but not so tight the rim vanishes.
-  const bundle = baseScene(t.bg, t.bg, t.fog[0], t.fog[1]);
-  arenaShell(bundle, t);
-
-  // Suspended idol over the altar pad.
-  const idolWire = basic(t.landmark, 0.75, true);
-  const idolFill = basic(0x2a0a3a, 0.7);
-  const idol = new THREE.Group();
-  for (let i = 0; i < 3; i++) {
-    const s = 2.6 - i * 0.7;
-    const boxGeo = new THREE.BoxGeometry(s, 0.5, s);
-    const w = new THREE.Mesh(boxGeo, idolWire);
-    w.position.y = i * 0.55;
-    const f = new THREE.Mesh(boxGeo, idolFill);
-    f.position.y = i * 0.55;
-    idol.add(w, f);
-  }
-  idol.position.set(0, 6.5, 0);
-  push(bundle, idol, { spinY: 0.35, bob: 0.4, bobSpeed: 0.7 });
-
-  // Candles ringing the altar pad — placed just OUTSIDE the 2.6 interaction
-  // radius so they frame it instead of standing in it.
-  const candleMat = basic(0xfff0c0, 0.85);
-  const flameMat = basic(t.accent, 0.95, false, true);
-  aroundRing(8, 3.6, (x, z) => {
-    const candle = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.13, 0.9, 6), candleMat);
-    candle.position.set(x, 0.45, z);
-    push(bundle, candle);
-    const flame = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.42, 6), flameMat);
-    flame.position.set(x, 1.15, z);
-    push(bundle, flame, { bob: 0.08, bobSpeed: 6 });
-  });
-
-  // Contraband stacks and hanging haze around the rim.
-  const stackMat = basic(t.landmark, 0.6, true);
-  aroundRing(12, LANDMARK_R, (x, z, a, i) => {
-    const h = 1 + (i % 3);
-    for (let k = 0; k < h; k++) {
-      const b = new THREE.Mesh(new THREE.BoxGeometry(1.6, 1.2, 1.6), stackMat);
-      b.position.set(x, 0.6 + k * 1.25, z);
-      b.rotation.y = a;
-      push(bundle, b);
-    }
-  });
-
-  const wispMat = basic(t.gridAccent, 0.3);
-  for (let i = 0; i < 8; i++) {
-    const a = Math.random() * Math.PI * 2;
-    const r = 8 + Math.random() * 10;
-    const wisp = new THREE.Mesh(new THREE.TorusGeometry(1.4, 0.5, 4, 10), wispMat);
-    wisp.position.set(Math.cos(a) * r, 5 + Math.random() * 4, Math.sin(a) * r);
-    wisp.rotation.set(Math.random(), Math.random(), Math.random());
-    push(bundle, wisp, { spinY: 0.1 + Math.random() * 0.2, bob: 0.6, bobSpeed: 0.4 });
-  }
-
-  lights(bundle, t.light, t.ambient);
-  return bundle;
+export function buildDiveSceneFor(kind: BreachKind, low = false) {
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(BACKGROUND);
+  const pilot = locator();
+  const arrow = pointer();
+  const meshes = [deck(kind, low), rim(kind), pilot, arrow];
+  scene.add(...meshes);
+  return { scene, meshes, pilot, arrow };
 }
 
-// ---------------------------------------------------------------------------
-// Public dispatcher
-// ---------------------------------------------------------------------------
+export type DiveScene = ReturnType<typeof buildDiveSceneFor>;
 
-const BUILDERS: Record<BreachKind, () => SceneBundle> = {
-  depot: buildDepotScene,
-  armory: buildArmoryScene,
-  bank: buildBankScene,
-  relay: buildRelayScene,
-  substation: buildSubstationScene,
-  stashden: buildStashdenScene,
-};
-
-/**
- * Build the themed dive scene for a breach kind. Returns the scene plus the
- * tracked mesh array; both must be passed to `disposeDiveScene` on teardown.
- * Falls back to the depot scene for unknown kinds.
- */
-export function buildDiveSceneFor(kind: BreachKind): SceneBundle {
-  const builder = BUILDERS[kind] ?? buildDepotScene;
-  return builder();
-}
-
-/**
- * Animate the scene's moving dressing (spinning crane arms, bobbing cores,
- * flickering flames). Walks only the tracked array and only the objects that
- * declared a motion, so the cost is a handful of transform writes per frame.
- */
-export function tickDiveScene(meshes: THREE.Object3D[], dt: number, time: number): void {
-  for (const obj of meshes) {
-    const m = obj.userData.motion as Motion | undefined;
-    if (!m) continue;
-    if (m.spinY) obj.rotation.y += m.spinY * dt;
-    if (m.spinX) obj.rotation.x += m.spinX * dt;
-    if (m.bob)
-      obj.position.y = (m.baseY ?? 0) + Math.sin(time * (m.bobSpeed ?? 1) + (m.phase ?? 0)) * m.bob;
-  }
-}
-
-/**
- * Tear down a dive scene: remove every tracked object, dispose its geometry
- * and material (handling Material arrays), and clear the tracking array.
- * Modeled on LevelSystem.disposeLevel.
- *
- * NOTE: dive markers and ICE meshes are deliberately NOT in this array — they
- * share cached geometry across dives and own their own teardown.
- */
-export function disposeDiveScene(scene: THREE.Scene, meshes: THREE.Object3D[]): void {
+/** Only the four scene-owned meshes are released here. The fighter returns
+ * to the arena, and hazards, markers and ICE own their separate resources. */
+export function disposeDiveScene({ scene, meshes }: DiveScene) {
   for (const obj of meshes) {
     scene.remove(obj);
-    obj.traverse((child) => {
-      if (child instanceof THREE.Mesh || child instanceof THREE.LineSegments) {
-        if (child.geometry) child.geometry.dispose();
-        if (child.material) {
-          if (Array.isArray(child.material)) child.material.forEach((m) => m.dispose());
-          else child.material.dispose();
-        }
-      }
-    });
+    if (obj instanceof THREE.InstancedMesh) obj.dispose();
+    obj.geometry.dispose();
+    obj.material.map?.dispose();
+    obj.material.dispose();
   }
   meshes.length = 0;
 }

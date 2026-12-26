@@ -1,303 +1,435 @@
-/**
- * WebRTC P2P transport for co-op state sync.
- *
- * Why: through the relay every packet travels client → signaling server (HF
- * Space, possibly another continent) → host. A direct WebRTC data channel cuts
- * that to a single peer-to-peer hop (~1-5ms on LAN, ISP-latency on WAN) and —
- * because it runs SCTP-over-UDP configured unreliable/unordered — a dropped
- * packet never stalls the ones behind it (no TCP head-of-line blocking).
- *
- * Topology: host-star mesh. The host is always the offerer; each client
- * answers. One negotiated data channel per pair:
- *   - id 0 "state": ordered:false, maxRetransmits:0 — 30Hz snapshots where
- *     only the newest matters (receivers dedupe via sequence numbers).
- * Low-rate reliable traffic (shoot events, chest/revive/game-over) stays on
- * the socket.io relay: it's sporadic, needs reliability, and isn't latency-
- * critical the way position sync is.
- *
- * Fallback: if ICE fails (symmetric NAT without TURN, ~10-15% of networks),
- * the channel simply never opens and callers keep using the relay — per peer.
- */
-
+/** Host-star WebRTC for perishable state. Reliable decisions stay on Socket.IO. */
 import type { Socket } from 'socket.io-client';
 import { uiState } from './UIState.svelte';
+import { FrameAssembler } from './net/fragments';
+import { MAX_INPUT_BYTES, MAX_SNAPSHOT_BYTES } from '../../shared/protocol.js';
 
-type RtcMessageHandler = (type: string, data: any, fromId: string) => void;
-
-interface Peer {
+type Handler = (type: 'hu' | 'cu', data: unknown, fromId: string) => void;
+interface Link {
   pc: RTCPeerConnection;
   state: RTCDataChannel;
-  rtt: number; // last measured round-trip in ms (-1 = unknown)
-  pingTimer: ReturnType<typeof setInterval> | null;
+  candidates: RTCIceCandidateInit[];
+  assembler: FrameAssembler;
+  rtt: number;
+  lastPingAck: number;
+  saturatedAt: number;
+  relayed: boolean;
+  aliveAt: number;
+  gameAt: number;
+  confirmedAt: number;
+  sentAt: number;
+  probeAt: number;
+  pingAt: number;
+  requestedAt: number;
+  coverUntil: number;
+  stalledAt: number;
+  startedAt: number;
+  generation: number;
+  timer: ReturnType<typeof setInterval>;
 }
 
-// STUN is enough to discover your public address, but it cannot get you
-// through a symmetric or carrier-grade NAT — the two peers simply never find a
-// working path and the connection silently falls back to the socket relay
-// (higher latency, and all traffic through the signaling box). CGNAT is the
-// norm on Egyptian and UAE mobile carriers, which is the exact audience for the
-// Capacitor build, so a TURN relay is not optional here.
-//
-// Self-hosted coturn wins when configured (see .env: VITE_TURN_URL /
-// VITE_TURN_USER / VITE_TURN_PASS — point these at the Oracle always-free VM).
-// Otherwise fall back to the Open Relay Project's free tier so a fresh checkout
-// still connects for CGNAT players without any setup.
-const env = import.meta.env as Record<string, string | undefined>;
-
-function buildIceServers(): RTCIceServer[] {
-  const servers: RTCIceServer[] = [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun.cloudflare.com:3478' },
-  ];
-
-  const turnUrl = env.VITE_TURN_URL;
-  if (turnUrl) {
-    servers.push({
-      urls: turnUrl.split(',').map((u) => u.trim()),
-      username: env.VITE_TURN_USER ?? '',
-      credential: env.VITE_TURN_PASS ?? '',
-    });
-    return servers;
-  }
-
-  // Open Relay Project free tier. Port 443/TCP matters: restrictive mobile and
-  // corporate networks that drop UDP will still get through on it.
-  servers.push({
-    urls: [
-      'turn:openrelay.metered.ca:80',
-      'turn:openrelay.metered.ca:443',
-      'turn:openrelay.metered.ca:443?transport=tcp',
-    ],
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  });
-  return servers;
+interface Signal {
+  fromId: string;
+  data: {
+    sdp?: RTCSessionDescriptionInit;
+    candidate?: RTCIceCandidateInit;
+    generation?: number;
+    restart?: boolean;
+  };
 }
 
-const ICE_SERVERS: RTCIceServer[] = buildIceServers();
-
-const peers = new Map<string, Peer>();
+const peers = new Map<string, Link>();
+const DIRECT_BUFFER_LIMIT = 64 * 1024;
 let signalSocket: Socket | null = null;
-let signalRoom = '';
-let messageHandler: RtcMessageHandler | null = null;
-let signalsBound = false;
+let roomCode = '';
+let allowed = new Set<string>();
+let offerer = false;
+let messageHandler: Handler | null = null;
+let generation = 0;
+let iceServers: RTCIceServer[] = [];
+let iceRevision = 0;
+const STUN: RTCIceServer[] = [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
+];
 
-function sendSignal(targetId: string, data: any) {
-  signalSocket?.emit('rtc-signal', { roomCode: signalRoom, targetId, data });
-}
-
-/**
- * Log whether this peer connected directly or via a TURN relay.
- *
- * Without this there is no way to tell that TURN is doing any work — a broken
- * or expired TURN credential looks exactly like "some players can't connect",
- * which is the failure mode the handoff doc calls out as hardest to diagnose.
- */
-async function reportCandidateType(pc: RTCPeerConnection, peerId: string): Promise<void> {
+// Initial direct candidates are gathered while players are in the lobby.
+// A managed TURN deployment issues short-lived credentials from the relay.
+export async function loadIceServers(base: string, managed: boolean) {
+  iceServers = STUN;
+  const revision = ++iceRevision;
+  if (!managed) return;
   try {
-    const stats = await pc.getStats();
-    let pair: any = null;
-    stats.forEach((r: any) => {
-      if (r.type === 'candidate-pair' && (r.selected || r.state === 'succeeded') && !pair) pair = r;
+    const response = await fetch(base + '/ice', {
+      signal: AbortSignal.timeout(3500),
+      cache: 'no-store',
     });
-    if (!pair) return;
-    const local: any = stats.get(pair.localCandidateId);
-    const remote: any = stats.get(pair.remoteCandidateId);
-    const relayed = local?.candidateType === 'relay' || remote?.candidateType === 'relay';
-    uiState.netRelayed = relayed;
-    console.log(
-      `[RTC] ${peerId} connected via ${relayed ? 'TURN relay' : 'direct'} ` +
-        `(local=${local?.candidateType ?? '?'} remote=${remote?.candidateType ?? '?'})`,
-    );
+    if (!response.ok) return;
+    const body = await response.json();
+    if (revision !== iceRevision) return;
+    const server = body?.iceServers?.[0];
+    if (
+      !Array.isArray(server?.urls) ||
+      !server.urls.length ||
+      !server.urls.every((v: unknown) => typeof v === 'string' && /^turns?:/.test(v)) ||
+      typeof server.username !== 'string' ||
+      typeof server.credential !== 'string'
+    )
+      return;
+    iceServers = [...STUN, server];
+    // A lobby can be ready before /ice. Preserve all established paths and
+    // gather relay candidates promptly if a first attempt is still pending.
+    for (const [id, link] of peers) {
+      if (connected(link)) continue;
+      if (offerer) void offer(id);
+      else signal(id, { restart: true });
+    }
   } catch {
-    // getStats shape varies by browser — diagnostics only, never fatal.
+    /* No TURN available. STUN and the socket relay remain usable. */
   }
 }
 
-function createPeer(peerId: string): Peer {
-  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-
-  // Negotiated channel with a fixed id: both sides construct it symmetrically,
-  // no ondatachannel race. Unreliable + unordered = UDP-like.
-  const state = pc.createDataChannel('state', {
-    negotiated: true,
-    id: 0,
-    ordered: false,
-    maxRetransmits: 0,
-  });
-
-  const peer: Peer = { pc, state, rtt: -1, pingTimer: null };
-
-  pc.onicecandidate = (e) => {
-    if (e.candidate) sendSignal(peerId, { candidate: e.candidate.toJSON() });
-  };
-
-  pc.onconnectionstatechange = () => {
-    if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) {
-      // Leave the peer entry; channel readyState gates sending, so traffic
-      // falls back to the relay automatically. Stop measuring.
-      if (peer.pingTimer) {
-        clearInterval(peer.pingTimer);
-        peer.pingTimer = null;
-      }
-      peer.rtt = -1;
-      updateTransportUi();
-    }
-  };
-
-  state.onopen = () => {
-    console.log(`[RTC] P2P state channel open → ${peerId}`);
-    // RTT probe every 2s (also acts as a keepalive for NAT bindings)
-    peer.pingTimer = setInterval(() => {
-      if (state.readyState === 'open') {
-        state.send(JSON.stringify({ t: '__ping', d: performance.now() }));
-      }
-    }, 2000);
-    updateTransportUi();
-    void reportCandidateType(pc, peerId);
-  };
-
-  state.onclose = () => updateTransportUi();
-
-  state.onmessage = (e) => {
-    let msg: { t: string; d: any };
-    try {
-      msg = JSON.parse(e.data);
-    } catch {
-      return;
-    }
-    if (msg.t === '__ping') {
-      if (state.readyState === 'open') state.send(JSON.stringify({ t: '__pong', d: msg.d }));
-      return;
-    }
-    if (msg.t === '__pong') {
-      peer.rtt = Math.round(performance.now() - msg.d);
-      updateTransportUi();
-      return;
-    }
-    messageHandler?.(msg.t, msg.d, peerId);
-  };
-
-  peers.set(peerId, peer);
-  return peer;
+function signal(targetId: string, data: Signal['data']) {
+  if (signalSocket?.connected && allowed.has(targetId))
+    signalSocket.emit('rtc-signal', { roomCode, targetId, data });
 }
 
-async function handleSignal(fromId: string, data: any) {
-  let peer = peers.get(fromId);
+function connected(p: Link) {
+  return (
+    p.state.readyState === 'open' &&
+    p.pc.connectionState !== 'failed' &&
+    p.pc.connectionState !== 'closed' &&
+    p.pc.connectionState !== 'disconnected'
+  );
+}
 
+// An open SCTP channel does not guarantee bidirectional delivery. Require both
+// incoming game packets and confirmation that our peer has seen a complete
+// frame. Tiny pongs alone can succeed while large fragmented updates stall.
+function usable(p: Link, now = performance.now()) {
+  if (!connected(p)) return false;
+  if (!p.sentAt || now - p.sentAt > 2000) return now - p.aliveAt < 4200;
+  if (p.saturatedAt && now - p.saturatedAt > 110) return false;
+  // Tolerate a burst of missing 20 Hz frames plus network delay, while
+  // switching a healthy low-latency link to the relay within a few ticks.
+  const tolerance = Math.min(1200, Math.max(255, p.rtt * 1.8 + 175));
+  return now - p.gameAt < tolerance && now - p.confirmedAt < tolerance + 125;
+}
+
+function refreshUi() {
+  let open = 0,
+    worst = -1,
+    relayed = false;
+  for (const link of peers.values()) {
+    if (!usable(link)) continue;
+    open++;
+    worst = Math.max(worst, link.rtt);
+    relayed ||= link.relayed;
+  }
+  uiState.netTransport = !open ? 'relay' : open === allowed.size ? 'p2p' : 'mixed';
+  uiState.netRelayed = relayed;
+  uiState.netRtt = open === allowed.size && open ? worst : Math.max(worst, uiState.relayRtt);
+}
+
+async function inspectPair(id: string, link: Link) {
   try {
-    if (data.sdp) {
-      if (data.sdp.type === 'offer') {
-        // Host offered to us (client side): build our end and answer.
-        if (!peer) peer = createPeer(fromId);
-        await peer.pc.setRemoteDescription(data.sdp);
-        const answer = await peer.pc.createAnswer();
-        await peer.pc.setLocalDescription(answer);
-        sendSignal(fromId, { sdp: peer.pc.localDescription });
-      } else if (data.sdp.type === 'answer' && peer) {
-        await peer.pc.setRemoteDescription(data.sdp);
-      }
-    } else if (data.candidate && peer) {
-      await peer.pc.addIceCandidate(data.candidate);
-    }
-  } catch (err) {
-    console.warn('[RTC] signaling error (falling back to relay):', err);
+    const stats = await link.pc.getStats();
+    if (peers.get(id) !== link) return;
+    let selected = '';
+    stats.forEach((r) => {
+      if (r.type === 'transport' && r.selectedCandidatePairId) selected = r.selectedCandidatePairId;
+    });
+    const pair = stats.get(selected);
+    if (!pair) return;
+    link.relayed =
+      stats.get(pair.localCandidateId)?.candidateType === 'relay' ||
+      stats.get(pair.remoteCandidateId)?.candidateType === 'relay';
+    refreshUi();
+  } catch {
+    /* Browser diagnostics are optional. */
   }
 }
 
-/**
- * Start P2P connections. Host calls with every client's connId (it offers);
- * clients call with no peer list and simply answer the host's offer.
- */
-export function initRtc(
-  socket: Socket,
-  roomCode: string,
-  offerToPeerIds: string[],
-  onMessage: RtcMessageHandler,
-) {
-  signalSocket = socket;
-  signalRoom = roomCode;
-  messageHandler = onMessage;
-
-  if (!signalsBound) {
-    signalsBound = true;
-    socket.on('rtc-signal', ({ fromId, data }) => handleSignal(fromId, data));
-  }
-
-  if (typeof RTCPeerConnection === 'undefined') {
-    console.warn('[RTC] WebRTC unavailable — staying on relay transport');
-    return;
-  }
-
-  for (const peerId of offerToPeerIds) {
-    if (peers.has(peerId)) continue;
-    const peer = createPeer(peerId);
-    peer.pc
-      .createOffer()
-      .then(async (offer) => {
-        await peer.pc.setLocalDescription(offer);
-        sendSignal(peerId, { sdp: peer.pc.localDescription });
-      })
-      .catch((err) => console.warn('[RTC] offer failed:', err));
-  }
-  updateTransportUi();
-}
-
-/** True when a direct channel to this peer is open. */
-export function isRtcOpen(peerId: string): boolean {
-  return peers.get(peerId)?.state.readyState === 'open';
-}
-
-/** Send a state message P2P. Returns false if the channel isn't open. */
-export function rtcSendStateTo(peerId: string, type: string, data: any): boolean {
-  const peer = peers.get(peerId);
-  if (!peer || peer.state.readyState !== 'open') return false;
+function sendString(link: Link, value: string) {
+  if (link.state.readyState !== 'open') return false;
   try {
-    peer.state.send(JSON.stringify({ t: type, d: data }));
+    link.state.send(value);
     return true;
   } catch {
     return false;
   }
 }
 
-export function closeRtcPeer(peerId: string) {
-  const peer = peers.get(peerId);
-  if (peer) {
-    if (peer.pingTimer) clearInterval(peer.pingTimer);
+function createPeer(id: string, version: number) {
+  const pc = new RTCPeerConnection({ iceServers });
+  const state = pc.createDataChannel('state', {
+    negotiated: true,
+    id: 0,
+    ordered: false,
+    maxRetransmits: 0,
+  });
+  state.binaryType = 'arraybuffer';
+  const now = performance.now();
+  const ping = () => {
+    if (state.readyState !== 'open') return;
+    const at = performance.now();
+    const active = uiState.lobby.started && uiState.gameState !== 'GAME_OVER';
+    if (at - link.pingAt < (active ? 100 : 1250)) return;
+    link.pingAt = at;
+    sendString(link, JSON.stringify({ t: '__ping', d: at }));
+  };
+  const link: Link = {
+    pc,
+    state,
+    candidates: [],
+    assembler: new FrameAssembler(),
+    rtt: -1,
+    lastPingAck: 0,
+    saturatedAt: 0,
+    relayed: false,
+    aliveAt: now,
+    gameAt: now,
+    confirmedAt: now,
+    sentAt: 0,
+    probeAt: 0,
+    pingAt: -Infinity,
+    requestedAt: -Infinity,
+    coverUntil: 0,
+    startedAt: now,
+    stalledAt: 0,
+    generation: version,
+    timer: setInterval(() => {
+      if (peers.get(id) !== link) return;
+      ping();
+      if (usable(link)) link.stalledAt = 0;
+      else if (!link.stalledAt) link.stalledAt = performance.now();
+      else if (offerer && performance.now() - link.stalledAt > 12000) offer(id);
+      refreshUi();
+    }, 125),
+  };
+  peers.set(id, link);
+  pc.onicecandidate = (e) => {
+    if (e.candidate && peers.get(id) === link)
+      signal(id, { candidate: e.candidate.toJSON(), generation: version });
+  };
+  pc.onconnectionstatechange = refreshUi;
+  state.onopen = () => {
+    if (peers.get(id) !== link) return;
+    link.gameAt = link.confirmedAt = link.aliveAt = performance.now();
+    ping();
+    refreshUi();
+    void inspectPair(id, link);
+  };
+  state.onclose = refreshUi;
+  state.onerror = refreshUi;
+  state.onmessage = (e) => {
+    if (peers.get(id) !== link || !allowed.has(id)) return;
+    const now = performance.now();
+    if (e.data instanceof ArrayBuffer) {
+      if (offerer) return;
+      const data = link.assembler.receive(e.data, now);
+      if (data) {
+        link.gameAt = link.aliveAt = now;
+        messageHandler?.('hu', data, id);
+      }
+      return;
+    }
+    if (
+      typeof e.data !== 'string' ||
+      e.data.length > (offerer ? MAX_INPUT_BYTES : MAX_SNAPSHOT_BYTES)
+    )
+      return;
+    let msg;
     try {
-      peer.state.close();
-      peer.pc.close();
+      msg = JSON.parse(e.data);
     } catch {
-      /* already closed */
+      return;
     }
-    peers.delete(peerId);
-  }
-  updateTransportUi();
+    if (!msg) return;
+    if (msg.t === '__ping' && Number.isFinite(msg.d)) {
+      // A one-way interruption can leave this direction fully functional.
+      // Respect a short request for backup without treating it as a frame.
+      if (msg.stalled === true) link.coverUntil = now + 125;
+      sendString(
+        link,
+        JSON.stringify({ t: '__pong', d: msg.d, age: Math.round(now - link.gameAt) }),
+      );
+    } else if (
+      msg.t === '__pong' &&
+      Number.isFinite(msg.d) &&
+      msg.d <= now &&
+      now - msg.d < 15000
+    ) {
+      link.aliveAt = now;
+      // Use the sender's clock to estimate when the peer last observed data.
+      // An out-of-order pong can never displace a newer acknowledgement.
+      const age = Number.isFinite(msg.age) ? Math.max(0, msg.age) : 0;
+      link.confirmedAt = Math.max(link.confirmedAt, msg.d - age);
+      if (msg.d > link.lastPingAck) {
+        link.lastPingAck = msg.d;
+        const sample = now - msg.d;
+        link.rtt = Math.round(link.rtt < 0 ? sample : 0.72 * link.rtt + 0.28 * sample);
+      }
+      refreshUi();
+    } else if (msg.t === (offerer ? 'cu' : 'hu')) {
+      link.gameAt = link.aliveAt = now;
+      messageHandler?.(msg.t, msg.d, id);
+    }
+  };
+  return link;
 }
 
+async function offer(id: string) {
+  if (!allowed.has(id) || !offerer || typeof RTCPeerConnection === 'undefined') return;
+  closeRtcPeer(id);
+  try {
+    const link = createPeer(id, ++generation);
+    await link.pc.setLocalDescription(await link.pc.createOffer());
+    if (peers.get(id) === link)
+      signal(id, { sdp: link.pc.localDescription!, generation: link.generation });
+  } catch {
+    // Channel creation can throw in restricted browser contexts. Stay on relay.
+    refreshUi();
+  }
+}
+
+async function handleSignal({ fromId: id, data }: Signal) {
+  if (!allowed.has(id) || !data || typeof RTCPeerConnection === 'undefined') return;
+  let link = peers.get(id);
+  const version = data.generation ?? 0;
+  try {
+    if (data.restart && offerer) {
+      if (!link || performance.now() - link.startedAt > 1000) void offer(id);
+      return;
+    }
+    if (data.sdp?.type === 'offer' && !offerer) {
+      if (link && link.generation !== version) {
+        closeRtcPeer(id);
+        link = undefined;
+      }
+      link ??= createPeer(id, version);
+    }
+    if (!link && !offerer && data.candidate) link = createPeer(id, version);
+    if (!link || (data.generation !== undefined && link.generation !== version)) return;
+    const pc = link.pc;
+    if (data.sdp?.type === (offerer ? 'answer' : 'offer')) {
+      await pc.setRemoteDescription(data.sdp);
+      if (peers.get(id) !== link) return;
+      for (const c of link.candidates.splice(0)) await pc.addIceCandidate(c).catch(() => {});
+      if (!offerer) {
+        await pc.setLocalDescription(await pc.createAnswer());
+        if (peers.get(id) === link) signal(id, { sdp: pc.localDescription!, generation: version });
+      }
+    } else if (data.candidate) {
+      if (pc.remoteDescription) await pc.addIceCandidate(data.candidate);
+      else if (link.candidates.length < 64) link.candidates.push(data.candidate);
+    }
+  } catch {
+    refreshUi();
+  }
+}
+
+/** Reconcile only changed seats, including after a new Socket.IO connection. */
+export function initRtc(
+  socket: Socket,
+  code: string,
+  ids: string[],
+  isHost: boolean,
+  onMessage: Handler,
+) {
+  if (socket !== signalSocket || roomCode !== code || isHost !== offerer) {
+    closeRtc();
+    signalSocket = socket;
+    signalSocket.on('rtc-signal', handleSignal);
+    roomCode = code;
+    offerer = isHost;
+  }
+  messageHandler = onMessage;
+  allowed = new Set(ids);
+  for (const id of peers.keys()) if (!allowed.has(id)) closeRtcPeer(id);
+  if (isHost) for (const id of ids) if (!peers.has(id)) void offer(id);
+  refreshUi();
+}
+
+export function isRtcOpen(peerId: string) {
+  const link = peers.get(peerId);
+  return !!link && usable(link);
+}
+
+/** Keep one state in a single SCTP message when both sides support it.
+ * Conservative peers and unusually large waves use the fragmenter. */
+export function needsFragments(peerId: string, bytes: number) {
+  if (bytes <= 14 * 1024) return false;
+  const link = peers.get(peerId);
+  if (!link || !connected(link)) return false;
+  const budget = link.pc.sctp?.maxMessageSize ?? 0;
+  return bytes > Math.min(budget, 48 * 1024);
+}
+
+/** A brief gap gets a few redundant updates before the slower route detector
+ * changes the HUD. Keep the direct send running. The receiver accepts only
+ * the first copy of each sequence number. Legacy rooms lack that guarantee. */
+function coverGap(link: Link, now: number) {
+  // Inputs run at 30 Hz. A large horde can slow snapshots to 20 Hz.
+  // Leave room for a lost packet and jitter before covering either lane.
+  const grace = Math.min(360, (offerer ? 95 : 120) + Math.max(0, link.rtt) * 0.5);
+  if (now - link.gameAt < grace) return now < link.coverUntil;
+  if (now - link.requestedAt >= 90 && link.state.bufferedAmount <= DIRECT_BUFFER_LIMIT) {
+    link.requestedAt = now;
+    sendString(link, JSON.stringify({ t: '__ping', d: now, stalled: true }));
+  }
+  return true;
+}
+
+/** 'both' includes recovery probes. 'skip' drops an obsolete frame on a
+ * briefly saturated peer without building up a second queue on the relay. */
+export function sendRtc(
+  peerId: string,
+  packets: readonly ArrayBuffer[] | ArrayBuffer | string,
+  sequenced: boolean,
+): 'peer' | 'relay' | 'both' | 'skip' {
+  const link = peers.get(peerId);
+  if (!link || !connected(link)) return 'relay';
+  const now = performance.now();
+  if (!link.sentAt || now - link.sentAt > 2000) {
+    link.gameAt = link.confirmedAt = now;
+  }
+  link.sentAt = now;
+  if (link.state.bufferedAmount > DIRECT_BUFFER_LIMIT) link.saturatedAt ||= now;
+  else link.saturatedAt = 0;
+  const direct = usable(link, now);
+  if (!direct) {
+    // Keep sending an occasional real game packet while the socket carries
+    // the live feed. This recovers automatically even after asymmetric loss.
+    if (now - link.probeAt < 105) return 'relay';
+    link.probeAt = now;
+  }
+  const backup = !direct || (sequenced && coverGap(link, now));
+  if (link.state.bufferedAmount > DIRECT_BUFFER_LIMIT) return backup ? 'relay' : 'skip';
+  try {
+    if (typeof packets === 'string') link.state.send(packets);
+    else if (packets instanceof ArrayBuffer) link.state.send(packets);
+    else for (const part of packets) link.state.send(part);
+    return backup ? 'both' : 'peer';
+  } catch {
+    return 'relay';
+  }
+}
+
+export function closeRtcPeer(id: string) {
+  const link = peers.get(id);
+  if (!link) return;
+  peers.delete(id);
+  clearInterval(link.timer);
+  link.state.onclose = link.pc.onconnectionstatechange = null;
+  link.state.close();
+  link.pc.close();
+  refreshUi();
+}
 export function closeRtc() {
-  for (const id of [...peers.keys()]) closeRtcPeer(id);
+  signalSocket?.off('rtc-signal', handleSignal);
+  signalSocket = null;
+  allowed.clear();
   messageHandler = null;
-  signalRoom = '';
-  updateTransportUi();
-}
-
-/** Reflect current transport + best RTT into the HUD state. */
-function updateTransportUi() {
-  if (peers.size === 0) {
-    uiState.netTransport = 'relay';
-    uiState.netRtt = -1;
-    return;
-  }
-  let open = 0;
-  let bestRtt = -1;
-  for (const p of peers.values()) {
-    if (p.state.readyState === 'open') {
-      open++;
-      if (p.rtt >= 0 && (bestRtt === -1 || p.rtt < bestRtt)) bestRtt = p.rtt;
-    }
-  }
-  uiState.netTransport = open === 0 ? 'relay' : open === peers.size ? 'p2p' : 'mixed';
-  uiState.netRtt = bestRtt;
+  for (const id of peers.keys()) closeRtcPeer(id);
+  refreshUi();
 }

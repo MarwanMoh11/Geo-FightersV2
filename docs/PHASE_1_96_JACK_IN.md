@@ -1,5 +1,7 @@
 # Phase 1.96 — JACK IN: Enterable Buildings & Breach Running
 
+> Historical planning document. See the [release guide](RELEASE.md) for the current build and deployment procedure.
+
 **Status: SHIPPED (2026-07-10).** All six node kinds live with doors, holo-signs,
 power-lines, the GridRunner overlay, security ramp, OVERCLOCK, ICE TRACER,
 CYPHER/BYTE perks and the SKELETON KEY drop. Live-verified: depot breach full

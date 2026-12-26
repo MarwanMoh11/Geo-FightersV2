@@ -3,7 +3,8 @@
   // SPACE) inside the glowing arc to set each lock. Arcs shrink, speed
   // climbs, direction flips per lock; high security adds a red DECOY arc
   // that costs you time if you bite. Tap-native by design.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
+  import { uiState } from '../../core/UIState.svelte';
 
   interface Props {
     sec: number;
@@ -17,17 +18,9 @@
     flash: (msg: string) => void;
     penalty: (seconds: number) => void;
   }
-  let {
-    sec,
-    overclock,
-    mercy,
-    running,
-    decoys,
-    coach = false,
-    win,
-    flash,
-    penalty,
-  }: Props = $props();
+  let { running, coach = false, win, flash, penalty, ...rules }: Props = $props();
+  // Each breach mounts a fresh game. Keep its rules fixed as the shell changes phase.
+  const { sec, overclock, mercy, decoys } = untrack(() => ({ ...rules }));
 
   // Capped at 5, not 6. Every lock is an independent chance to eat a trace
   // penalty, so the count multiplies the per-lock difficulty rather than
@@ -123,6 +116,8 @@
   }
 
   function onKey(e: KeyboardEvent): void {
+    if (!running || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (e.target instanceof HTMLButtonElement && !e.target.classList.contains('ct-wrap')) return;
     if (e.code === 'Space' || e.code === 'Enter') {
       e.preventDefault();
       e.stopPropagation();
@@ -184,7 +179,7 @@
 <!-- A real <button> is the tap surface: mobile Safari reliably fires
      pointer/touch events on buttons but is flaky on plain divs — that was
      why "tapping doesn't work" here while the button-based games did. -->
-<button class="ct-wrap" type="button" onpointerdown={tap}>
+<button class="ct-wrap" type="button" aria-label="Stop the needle" onpointerdown={tap}>
   <div class="dial" class:good={hitFlash === 'good'} class:bad={hitFlash === 'bad'}>
     <!-- Track sits under the arc gradient. Without it the dial was invisible
          except for the lit arc, so there was no read on how far the needle
@@ -211,9 +206,11 @@
         {/each}
       </div>
       {#if coaching}
-        <div class="hub-cue" class:now={inTarget}>{inTarget ? 'TAP NOW' : 'WAIT…'}</div>
+        <div class="hub-cue" class:now={inTarget}>
+          {inTarget ? (uiState.usingGamepad ? 'PRESS A' : 'TAP NOW') : 'WAIT…'}
+        </div>
       {:else}
-        <div class="hub-hint">TAP IN THE ARC</div>
+        <div class="hub-hint">{uiState.usingGamepad ? 'A IN THE ARC' : 'TAP IN THE ARC'}</div>
       {/if}
     </div>
   </div>
@@ -282,7 +279,7 @@
 
   .marker {
     position: absolute;
-    inset: 0;
+    inset: 0 50%;
     z-index: 2;
     pointer-events: none;
   }

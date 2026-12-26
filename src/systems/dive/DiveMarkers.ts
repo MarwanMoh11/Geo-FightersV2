@@ -15,6 +15,7 @@
 // one cached geometry serves every marker of a shape.
 
 import * as THREE from 'three';
+import { assembly } from '../../core/DiveScenes';
 
 export type MarkerShape = 'pad' | 'crate' | 'exit' | 'altar' | 'zone';
 export type MarkerState = 'idle' | 'active' | 'done' | 'contested';
@@ -25,6 +26,7 @@ export interface DiveMarker {
   /** Interaction radius in world units — also the visual footprint. */
   radius: number;
   shape: MarkerShape;
+  color: number;
   state: MarkerState;
   /** 0..1 channel/hold fill. Drives the inner disc scale. */
   fill: number;
@@ -56,20 +58,29 @@ let GEO: {
   ringThin: THREE.RingGeometry;
   disc: THREE.CircleGeometry;
   beacon: THREE.CylinderGeometry;
-  crate: THREE.BoxGeometry;
+  crate: THREE.BufferGeometry;
   chevron: THREE.ConeGeometry;
   torus: THREE.TorusGeometry;
 } | null = null;
 
 function geo() {
   if (!GEO) {
+    // Gold straps and a white latch make a pickup distinct from hostile
+    // tumbling cubes, even when the ship is passing through a dense pack.
+    const { box, bake } = assembly(0xffd859);
+    box(0, 0, 0, 1.08, 0.52, 0.83, 0x9c5011);
+    box(0, 0.28, 0, 1.15, 0.18, 0.87, 0xffb72b);
+    box(0, 0.386, 0, 0.88, 0.05, 0.59, 0x482219);
+    for (const x of [-0.398, 0.398]) box(x, 0.067, 0, 0.125, 0.76, 0.91, 0xffd859);
+    box(0, 0.43, 0, 0.44, 0.08, 0.17, 0xffffff);
+    box(0, 0.43, 0, 0.17, 0.09, 0.44, 0xffffff);
     GEO = {
       ring: new THREE.RingGeometry(0.84, 1, 44),
       ringThin: new THREE.RingGeometry(0.95, 1, 44),
       disc: new THREE.CircleGeometry(0.8, 36),
       // Open-ended cylinder: a light shaft, not a solid pillar.
       beacon: new THREE.CylinderGeometry(0.16, 0.34, 1, 12, 1, true),
-      crate: new THREE.BoxGeometry(1, 1, 1),
+      crate: bake(),
       chevron: new THREE.ConeGeometry(0.34, 0.7, 4),
       torus: new THREE.TorusGeometry(1, 0.06, 6, 30),
     };
@@ -77,7 +88,7 @@ function geo() {
   return GEO;
 }
 
-const BEACON_HEIGHT = 11;
+const BEACON_HEIGHT = 4;
 
 /** Additive, depth-write-off material — the standard dive marker look. */
 function glow(color: number, opacity: number, side: THREE.Side = THREE.FrontSide) {
@@ -87,6 +98,7 @@ function glow(color: number, opacity: number, side: THREE.Side = THREE.FrontSide
     opacity,
     side,
     depthWrite: false,
+    forceSinglePass: true,
     blending: THREE.AdditiveBlending,
   });
 }
@@ -120,7 +132,7 @@ export function createMarker(scene: THREE.Scene, opt: MarkerOptions): DiveMarker
   ring.rotation.x = -Math.PI / 2;
   ring.scale.set(r, r, 1);
   ring.position.y = 0.04;
-  // Ground decals z-fight the floor on mobile depth buffers — force draw order.
+  // Ground decals sit above the deck but under the player.
   ring.renderOrder = 5;
   group.add(ring);
 
@@ -134,7 +146,7 @@ export function createMarker(scene: THREE.Scene, opt: MarkerOptions): DiveMarker
   group.add(disc);
 
   let beacon: THREE.Mesh | null = null;
-  if (opt.beacon !== false) {
+  if (opt.beacon !== false && opt.shape !== 'crate') {
     const bMat = glow(opt.color, 0.22, THREE.DoubleSide);
     mats.push(bMat);
     beacon = new THREE.Mesh(g.beacon, bMat);
@@ -146,25 +158,16 @@ export function createMarker(scene: THREE.Scene, opt: MarkerOptions): DiveMarker
   let body: THREE.Object3D | null = null;
   switch (opt.shape) {
     case 'crate': {
-      const solid = glow(opt.color, 0.5);
-      const wire = new THREE.MeshBasicMaterial({
-        color: 0xffffff,
-        wireframe: true,
+      const lacquer = new THREE.MeshBasicMaterial({
+        vertexColors: true,
         transparent: true,
-        opacity: 0.85,
-        depthWrite: false,
+        toneMapped: false,
       });
-      mats.push(solid, wire);
-      const b = new THREE.Group();
-      const s = r * 1.05;
-      const m1 = new THREE.Mesh(g.crate, solid);
-      m1.scale.setScalar(s);
-      const m2 = new THREE.Mesh(g.crate, wire);
-      m2.scale.setScalar(s);
-      b.add(m1, m2);
-      b.position.y = s * 0.65;
-      body = b;
-      group.add(b);
+      mats.push(lacquer);
+      body = new THREE.Mesh(g.crate, lacquer);
+      body.scale.setScalar(r);
+      body.position.y = r * 0.43;
+      group.add(body);
       break;
     }
     case 'exit': {
@@ -223,6 +226,7 @@ export function createMarker(scene: THREE.Scene, opt: MarkerOptions): DiveMarker
     z: opt.z,
     radius: r,
     shape: opt.shape,
+    color: opt.shape === 'crate' ? 0xffd859 : opt.color,
     state: 'idle',
     fill: 0,
     collected: false,
@@ -267,29 +271,31 @@ export function updateMarker(m: DiveMarker, dt: number, time: number): void {
   if (m.collected || m.hidden) return;
 
   const pulse = 0.5 + 0.5 * Math.sin(time * 3.2 + m.seed);
-  const tint = STATE_COLOR[m.state];
+  // An idle marker must recover its theme after a channel is interrupted.
+  // Exit pads stay green, including when they become the active target.
+  const tint = m.shape === 'exit' ? m.color : (STATE_COLOR[m.state] ?? m.color);
+  const finished = m.state === 'done';
 
-  m.ring.rotation.z += dt * (m.state === 'active' ? 1.6 : 0.5);
-  (m.ring.material as THREE.MeshBasicMaterial).opacity = 0.55 + pulse * 0.4;
-  if (tint !== undefined) (m.ring.material as THREE.MeshBasicMaterial).color.setHex(tint);
+  (m.ring.material as THREE.MeshBasicMaterial).opacity = finished ? 0.27 : 0.68 + pulse * 0.31;
+  (m.ring.material as THREE.MeshBasicMaterial).color.setHex(tint);
 
   // The disc is the channel meter: it grows from the centre as `fill` climbs.
   const f = Math.max(0.001, m.fill);
   m.disc.scale.set(f * m.radius, f * m.radius, 1);
-  (m.disc.material as THREE.MeshBasicMaterial).opacity = m.fill > 0 ? 0.55 : 0.16;
-  if (tint !== undefined) (m.disc.material as THREE.MeshBasicMaterial).color.setHex(tint);
+  (m.disc.material as THREE.MeshBasicMaterial).opacity = finished ? 0.12 : m.fill > 0 ? 0.43 : 0.16;
+  (m.disc.material as THREE.MeshBasicMaterial).color.setHex(tint);
 
   if (m.beacon) {
     const bm = m.beacon.material as THREE.MeshBasicMaterial;
-    bm.opacity = m.state === 'done' ? 0.08 : 0.14 + pulse * 0.16;
-    if (tint !== undefined) bm.color.setHex(tint);
+    bm.opacity = finished ? 0.03 : 0.09 + pulse * 0.12;
+    bm.color.setHex(tint);
   }
 
   if (m.body) {
     switch (m.shape) {
       case 'crate':
-        m.body.rotation.y += dt * 1.1;
-        m.body.position.y = m.radius * 0.65 + Math.sin(time * 2 + m.seed) * 0.16;
+        m.body.rotation.y += dt * 0.56;
+        m.body.position.y = m.radius * 0.43 + Math.sin(time * 2 + m.seed) * 0.1;
         break;
       case 'exit':
         m.body.position.y = Math.sin(time * 3 + m.seed) * 0.3;
@@ -313,6 +319,9 @@ export const MARKER_POP_TIME = 0.28;
 /** Consume a marker: plays the pop, then hides it. */
 export function popMarker(m: DiveMarker): void {
   if (m.collected || m.popTimer > 0) return;
+  // Only the ring pops. Expanding a collected opaque crate to twice its
+  // size would cover the pilot exactly when the pickup lands.
+  if (m.shape === 'crate' && m.body) m.body.visible = false;
   m.popTimer = MARKER_POP_TIME;
 }
 

@@ -15,25 +15,27 @@
  * visuals fire everywhere so the ult always LOOKS right on your screen.
  */
 
-import { world } from '../core/world';
+import { world, type Entity } from '../core/world';
 import { uiState, announce } from '../core/UIState.svelte.ts';
 import { getCharacter } from '../core/CharacterRegistry';
 import * as THREE from 'three';
-import { addTrauma } from './CameraSystem';
 import { playExplosion, playCollect } from '../core/audio';
-import { spawnDamageNumber } from './DamageNumberSystem';
-import { handleEnemyDeath } from './CollisionSystem';
-import { spawnCredit } from '../core/factories';
+import { spawnBlastFX } from './combatEffects';
+import { nearbyEnemies, shockBlast } from './CollisionSystem';
+import { syncLocalOverload, awardCredits } from './CombatPlayers';
 
-let wasOverloadActive = false;
-let railBubbleMesh: THREE.Mesh | null = null;
-let novaWellMesh: THREE.Mesh | null = null;
-let lashSpawnTimer = 0;
-let novaTickTimer = 0;
-let titanArmorApplied = false;
+interface Channel {
+  mesh?: THREE.Mesh;
+  lash: number;
+  echo: boolean;
+}
+const channels = new Map<Entity, Channel>();
+export function resetOverloads() {
+  for (const channel of channels.values()) channel.mesh?.removeFromParent();
+  channels.clear();
+}
 
 // Geometries & Materials cached
-const shockwaveGeo = new THREE.RingGeometry(0.1, 0.2, 32);
 const bubbleGeo = new THREE.SphereGeometry(1.8, 16, 16);
 const bubbleMat = new THREE.MeshBasicMaterial({
   color: 0x00ff88,
@@ -54,327 +56,219 @@ const wellMat = new THREE.MeshBasicMaterial({
   transparent: true,
   opacity: 0.55,
 });
+const WELL_RADIUS = 16;
+const PULSE_RADIUS = 5;
+const WELL_RIM = 4.25;
 
-/** True when this machine is allowed to change enemy HP (solo or co-op host). */
-function canDealDamage(): boolean {
-  return !uiState.isMultiplayer || uiState.isHost;
-}
-
-/** Expanding ring visual, reused by several ults. */
-function spawnRing(scene: THREE.Scene, pos: THREE.Vector3, color: number, radius: number) {
-  const mat = new THREE.MeshBasicMaterial({
-    color,
-    transparent: true,
-    opacity: 0.8,
-    side: THREE.DoubleSide,
-  });
-  const mesh = new THREE.Mesh(shockwaveGeo, mat);
-  mesh.rotation.x = -Math.PI / 2;
-  mesh.position.copy(pos);
-  mesh.position.y = 0.1;
-  scene.add(mesh);
-  world.add({
-    isParticle: true,
-    position: pos.clone(),
-    velocity: new THREE.Vector3(),
-    transform: mesh,
-    lifeTimer: 0,
-    maxLife: 1.0,
-    ringGrow: radius / 0.2 - 1,
-  });
-}
-
-/** Radial burst: damage + stun + optional knockback around a point. */
-function radialBlast(
-  scene: THREE.Scene,
-  pos: THREE.Vector3,
-  radius: number,
-  damage: number,
-  stun: number,
-  knock: number,
-) {
-  if (!canDealDamage()) return;
-  // NOTE: don't require 'stunTimer' in the query — fresh enemies that were
-  // never hit don't have it yet and would be silently immune to the blast
-  // (this bug shipped in the original Cypher ult).
-  const enemies = Array.from(world.with('isEnemy', 'position', 'health'));
-  for (const enemy of enemies) {
-    if (!enemy.health || enemy.health.current <= 0) continue;
-    const dx = enemy.position.x - pos.x;
-    const dz = enemy.position.z - pos.z;
-    const distSq = dx * dx + dz * dz;
-    if (distSq >= radius * radius) continue;
-
-    enemy.health.current -= damage;
-    enemy.stunTimer = stun;
-    enemy.hitFlashTimer = 0.15;
-    spawnDamageNumber(enemy.position, damage, 'enemy');
-
-    if (knock > 0 && enemy.velocity) {
-      const inv = 1 / (Math.sqrt(distSq) || 1);
-      enemy.velocity.x += dx * inv * knock;
-      enemy.velocity.z += dz * inv * knock;
+// At full pull an enemy can cross the entire pulse between damage ticks.
+// Ease toward a ring just inside the blast. Keep tangential motion and
+// outward knockback inside it, with no displacement or player immunity.
+function pullToRim(center: THREE.Vector3, dt: number) {
+  const approach = dt > 0 ? -Math.expm1(-12 * dt) / dt : 12;
+  for (const enemy of nearbyEnemies(center, WELL_RADIUS)) {
+    if (enemy.isBoss || enemy.isICE || !enemy.health || enemy.health.current <= 0) continue;
+    const { velocity, position } = enemy;
+    const dx = center.x - position.x;
+    const dz = center.z - position.z;
+    const distanceSq = dx * dx + dz * dz;
+    if (distanceSq <= WELL_RIM * WELL_RIM) {
+      const inward = velocity.x * dx + velocity.z * dz;
+      if (inward > 0) {
+        const scale = inward / distanceSq;
+        velocity.x -= dx * scale;
+        velocity.z -= dz * scale;
+      }
+      continue;
     }
-
-    if (enemy.health.current <= 0) {
-      handleEnemyDeath(enemy, scene);
-    }
+    const distance = Math.sqrt(distanceSq);
+    const scale = Math.min(26, (distance - WELL_RIM) * approach) / distance;
+    velocity.set(dx * scale, 0, dz * scale);
   }
 }
 
-/**
- * Per-frame overload tick: handle rising/falling edges for each character's
- * ultimate, run continuous effects (rail bubble, lash tears, nova gravity,
- * byte vacuum, ghost phase), and manage the overload timer.
- *
- * @param {number} dt - delta time since last frame in seconds
- * @param {THREE.Scene} scene - the Three.js scene for VFX and projectiles
- */
+function spawnRing(pos: THREE.Vector3, color: number, radius: number) {
+  spawnBlastFX(pos, radius, color, 1);
+}
+
+const chaosNames: Record<string, string> = {
+  nuke: 'CHAOS · OBLITERATE',
+  frenzy: 'CHAOS · FRENZY',
+  heal: 'CHAOS · RESTORE',
+  gold: 'CHAOS · GOLD RUSH',
+};
+
+function begin(scene: THREE.Scene, p: Entity, authority: boolean, dt: number) {
+  const channel: Channel = { lash: 0, echo: !!p.ultimateEcho };
+  channels.set(p, channel);
+  const char = p.character ?? 'cypher';
+  const ability = getCharacter(char).mechanic;
+  const effect = char === 'flux' ? p.ultimateEffect || 'frenzy' : char;
+  if (char === 'rail') channel.mesh = new THREE.Mesh(bubbleGeo, bubbleMat);
+  if (char === 'nova') {
+    channel.mesh = new THREE.Mesh(wellGeo, wellMat);
+    channel.mesh.rotation.x = -Math.PI / 2;
+  }
+  if (channel.mesh) scene.add(channel.mesh);
+
+  // A checkpoint can contain a running ability. Restore its persistent visuals,
+  // but never replay a slam, a full heal, or a payout after a host handoff.
+  const justStarted = !!p.ultimateStarted;
+  p.ultimateStarted = false;
+  if (!justStarted && (authority || (p.ultimateTime ?? 0) < ability.duration - 0.45))
+    return channel;
+  if (p.isLocalPlayer)
+    announce(
+      (chaosNames[effect] ?? ability.name.toUpperCase()) + (channel.echo ? ' · ECHO READY' : ''),
+    );
+  cast(scene, p, effect, authority && justStarted, false);
+  ability.onOverloadActivate?.({ player: p, scene, dt, authority });
+  return channel;
+}
+
+function cast(scene: THREE.Scene, p: Entity, effect: string, damage: boolean, echo: boolean) {
+  const pos = p.position;
+  switch (effect) {
+    case 'cypher':
+    case 'nuke':
+    case 'titan': {
+      playExplosion();
+      if (effect === 'titan') {
+        spawnRing(pos, 0xff8844, 10);
+        if (damage) shockBlast(p, scene, 10, 300, 2.5, 25);
+      } else {
+        const nuke = effect === 'nuke';
+        const radius = echo ? 14 : 18;
+        spawnRing(pos, nuke ? 0xff3377 : 0x00d5ff, radius);
+        if (damage)
+          shockBlast(p, scene, radius, echo ? 300 : nuke ? 600 : 500, nuke ? 2 : 3, nuke ? 10 : 0);
+      }
+      break;
+    }
+    case 'nova':
+      spawnRing(pos, 0xaa66ff, WELL_RADIUS);
+      break;
+    case 'byte':
+      playCollect(1.4);
+      spawnRing(pos, 0xffcc00, 20);
+      break;
+    case 'ghost':
+      spawnRing(pos, 0xccccff, 6);
+      break;
+    case 'frenzy':
+      if (damage && echo) p.ultimateTime = (p.ultimateTime ?? 0) + 2;
+      spawnRing(pos, 0xff3377, 8);
+      break;
+    case 'heal':
+      if (damage && p.health) {
+        p.health.current = Math.min(
+          p.health.max,
+          p.health.current + p.health.max * (echo ? 0.5 : 1),
+        );
+        p.invulnTimer = Math.max(p.invulnTimer ?? 0, echo ? 1 : 2);
+      }
+      spawnRing(pos, 0x00ff88, 8);
+      break;
+    case 'gold':
+      playCollect(1.5);
+      spawnRing(pos, 0xffd75e, 10);
+      if (damage) awardCredits(p, echo ? 30 : 60);
+      break;
+  }
+}
+
+function channelAbility(scene: THREE.Scene, p: Entity, dt: number, authority: boolean) {
+  const c = channels.get(p) ?? begin(scene, p, authority, dt);
+  const char = p.character ?? 'cypher';
+  // The pending flag travels with every snapshot. A promoted guest can
+  // finish an armed echo, while a spent one only produces feedback.
+  if (char === 'flux' && p.ultimateEffect) {
+    const echo = authority
+      ? p.ultimateEcho && (p.ultimateTime ?? 0) <= 4
+      : c.echo && !p.ultimateEcho;
+    if (echo) {
+      if (authority) p.ultimateEcho = false;
+      if (p.isLocalPlayer)
+        announce((chaosNames[p.ultimateEffect] ?? 'CHAOS').replace('CHAOS', 'ECHO'));
+      cast(scene, p, p.ultimateEffect, authority, true);
+    }
+    c.echo = !!p.ultimateEcho;
+  }
+  getCharacter(char).mechanic.onOverloadTick?.({ player: p, scene, dt, authority });
+  const mesh = c.mesh;
+  if (mesh) mesh.position.copy(p.position);
+  if (char === 'rail' && mesh) {
+    mesh.rotation.y += dt * 1.5;
+    mesh.rotation.x += dt * 0.5;
+  }
+  if (char === 'lash') {
+    c.lash += dt;
+    if (c.lash >= 0.15) {
+      c.lash -= 0.15;
+      const tear = new THREE.Mesh(tearGeo, tearMat);
+      tear.position.copy(p.position);
+      tear.position.y = 0.4;
+      tear.rotation.x = Math.PI;
+      scene.add(tear);
+      world.add({
+        isLashTear: true,
+        isParticle: true,
+        ownerConnId: p.connectionId,
+        position: tear.position.clone(),
+        velocity: new THREE.Vector3(),
+        transform: tear,
+        lifeTimer: 0,
+        maxLife: 3,
+        hitList: [],
+      });
+    }
+  }
+  if (char === 'nova' && mesh) {
+    mesh.position.y = 0.25;
+    mesh.rotation.z += dt * 4;
+    mesh.scale.setScalar((1 + Math.sin((p.ultimateTime ?? 0) * 8) * 0.12) * 2.2);
+    if (!authority) return;
+    pullToRim(p.position, dt);
+    p.aftershockTimer = (p.aftershockTimer ?? 0) + dt;
+    if (p.aftershockTimer >= 0.4) {
+      p.aftershockTimer -= 0.4;
+      shockBlast(p, scene, PULSE_RADIUS, 30, 0.3, 0);
+    }
+  }
+  // Byte's collection priority lives in LootSystem. PlayerControlSystem,
+  // WeaponSystem and hitPlayer consume the other continuous modifiers.
+}
+
 export function OverloadSystem(dt: number, scene: THREE.Scene) {
-  const player = world.with('isLocalPlayer', 'position', 'id').first;
-  if (!player) return;
-
-  const isActive = uiState.overloadActive;
-  const char = uiState.selectedCharacter;
-
-  // Passive trickle charging when not active
-  if (!isActive && uiState.gameState === 'PLAYING') {
-    uiState.overloadCharge = Math.min(100, uiState.overloadCharge + 0.3 * dt);
-  }
-
-  // 1. Rising Edge (Triggering the overload)
-  if (isActive && !wasOverloadActive) {
-    wasOverloadActive = true;
-    lashSpawnTimer = 0;
-    novaTickTimer = 0;
-
-    switch (char) {
-      case 'cypher': {
-        // SYSTEM REBOOT — screen-clearing shockwave + stun
-        announce('SYSTEM REBOOT');
-        addTrauma(1.0);
-        playExplosion();
-        spawnRing(scene, player.position, 0x00d5ff, 16);
-        radialBlast(scene, player.position, 18, 500, 3.0, 0);
-        break;
-      }
-      case 'rail': {
-        // SIEGE MODE — bubble shield (4× fire handled in WeaponSystem)
-        announce('SIEGE MODE');
-        railBubbleMesh = new THREE.Mesh(bubbleGeo, bubbleMat);
-        railBubbleMesh.position.copy(player.position);
-        scene.add(railBubbleMesh);
-        break;
-      }
-      case 'lash': {
-        announce('STATIC FIELD');
-        break; // tears spawn continuously below
-      }
-      case 'nova': {
-        // SINGULARITY — gravity well follows the player
-        announce('SINGULARITY');
-        novaWellMesh = new THREE.Mesh(wellGeo, wellMat);
-        novaWellMesh.rotation.x = -Math.PI / 2;
-        novaWellMesh.position.copy(player.position);
-        novaWellMesh.position.y = 0.25;
-        scene.add(novaWellMesh);
-        spawnRing(scene, player.position, 0xaa66ff, 14);
-        break;
-      }
-      case 'byte': {
-        // SALVAGE VORTEX — hoover the entire battlefield's loot
-        announce('SALVAGE VORTEX');
-        playCollect(1.4);
-        spawnRing(scene, player.position, 0xffcc00, 20);
-        break;
-      }
-      case 'ghost': {
-        // PHASE SHIFT — untouchable sprint (invuln applied continuously below)
-        announce('PHASE SHIFT');
-        spawnRing(scene, player.position, 0xccccff, 6);
-        break;
-      }
-      case 'titan': {
-        // SEISMIC SLAM — instant quake + temporary armor plating
-        announce('SEISMIC SLAM');
-        addTrauma(0.9);
-        playExplosion();
-        spawnRing(scene, player.position, 0xff8844, 12);
-        radialBlast(scene, player.position, 10, 300, 2.5, 25);
-        if (player.stats && !titanArmorApplied) {
-          player.stats.armor += 5;
-          titanArmorApplied = true;
-        }
-        break;
-      }
-      case 'flux': {
-        // CHAOS SURGE — spin the wheel
-        const effects = ['nuke', 'frenzy', 'heal', 'gold'] as const;
-        const rolled = effects[Math.floor(Math.random() * effects.length)];
-        uiState.fluxEffect = rolled;
-        switch (rolled) {
-          case 'nuke':
-            announce('CHAOS: OBLITERATE');
-            addTrauma(1.0);
-            playExplosion();
-            spawnRing(scene, player.position, 0xff3377, 16);
-            radialBlast(scene, player.position, 18, 600, 2.0, 10);
-            break;
-          case 'frenzy':
-            announce('CHAOS: FRENZY'); // 3× weapon tick in WeaponSystem
-            spawnRing(scene, player.position, 0xff3377, 8);
-            break;
-          case 'heal': {
-            announce('CHAOS: RESTORE');
-            const hp = (player as { health?: { current: number; max: number } }).health;
-            if (hp) hp.current = hp.max;
-            player.invulnTimer = 2.0;
-            spawnRing(scene, player.position, 0x00ff88, 8);
-            break;
-          }
-          case 'gold':
-            announce('CHAOS: GOLD RUSH');
-            playCollect(1.5);
-            spawnRing(scene, player.position, 0xffd75e, 10);
-            for (let i = 0; i < 12; i++) {
-              const a = (i / 12) * Math.PI * 2;
-              spawnCredit(
-                scene,
-                player.position.x + Math.cos(a) * 2.5,
-                player.position.z + Math.sin(a) * 2.5,
-                5,
-              );
-            }
-            break;
-        }
-        break;
+  const authority = !uiState.isMultiplayer || uiState.isHost;
+  for (const p of world.with('isPlayer', 'health')) {
+    const alive = (p.health?.current ?? 0) > 0;
+    if (authority) {
+      if (!alive) p.ultimateTime = 0;
+      if ((p.ultimateTime ?? 0) <= 0) {
+        p.ultimateStarted = false;
+        p.ultimateEcho = false;
+        p.ultimateEffect = '';
+        if (alive && !p.away)
+          p.overcharge = Math.min(
+            100,
+            (p.isLocalPlayer ? uiState.overloadCharge : (p.overcharge ?? 0)) + dt * 0.3,
+          );
       }
     }
-    const activeChar = getCharacter(uiState.selectedCharacter);
-    if (activeChar?.mechanic?.onOverloadActivate) {
-      activeChar.mechanic.onOverloadActivate({ player, scene, dt });
-    }
-  }
-
-  // 2. Continuous updates while active
-  if (isActive) {
-    uiState.overloadTimer -= dt;
-
-    if (uiState.overloadTimer <= 0) {
-      uiState.overloadActive = false;
-      deactivateOverload(scene, player);
-    } else {
-      const activeChar = getCharacter(uiState.selectedCharacter);
-      if (activeChar?.mechanic?.onOverloadTick) {
-        activeChar.mechanic.onOverloadTick({ player, scene, dt });
-      }
-      switch (char) {
-        case 'rail': {
-          if (railBubbleMesh) {
-            railBubbleMesh.position.copy(player.position);
-            railBubbleMesh.rotation.y += dt * 1.5;
-            railBubbleMesh.rotation.x += dt * 0.5;
-          }
-          break;
-        }
-        case 'lash': {
-          lashSpawnTimer += dt;
-          if (lashSpawnTimer >= 0.15) {
-            lashSpawnTimer = 0;
-            const mesh = new THREE.Mesh(tearGeo, tearMat);
-            mesh.position.copy(player.position);
-            mesh.position.y = 0.4;
-            mesh.rotation.x = Math.PI; // point downwards
-            scene.add(mesh);
-            world.add({
-              isLashTear: true,
-              isParticle: true, // Auto cleaned up by LifecycleSystem if transform exists
-              position: player.position.clone(),
-              velocity: new THREE.Vector3(),
-              transform: mesh,
-              lifeTimer: 0,
-              maxLife: 3.0,
-              hitList: [] as number[],
-            });
-          }
-          break;
-        }
-        case 'nova': {
-          // Gravity well: drag enemies toward the player, grind the close ones
-          if (novaWellMesh) {
-            novaWellMesh.position.copy(player.position);
-            novaWellMesh.position.y = 0.25;
-            novaWellMesh.rotation.z += dt * 4.0;
-            const pulse = 1 + Math.sin(uiState.overloadTimer * 8) * 0.12;
-            novaWellMesh.scale.setScalar(pulse * 2.2);
-          }
-          const pull = 26; // u/s of suction
-          for (const enemy of world.with('isEnemy', 'position', 'velocity', 'health')) {
-            if (enemy.isBoss) continue;
-            if (!enemy.health || enemy.health.current <= 0) continue;
-            const dx = player.position.x - enemy.position.x;
-            const dz = player.position.z - enemy.position.z;
-            const distSq = dx * dx + dz * dz;
-            if (distSq > 16 * 16 || distSq < 0.01) continue;
-            const inv = 1 / Math.sqrt(distSq);
-            enemy.velocity.x = dx * inv * pull;
-            enemy.velocity.z = dz * inv * pull;
-          }
-          // Grinder tick: damage everything caught near the core
-          novaTickTimer += dt;
-          if (novaTickTimer >= 0.4) {
-            novaTickTimer = 0;
-            radialBlast(scene, player.position, 5, 30, 0.3, 0);
-          }
-          break;
-        }
-        case 'byte': {
-          // Vacuum ALL loot on the field toward the player
-          const suck = 38;
-          for (const gem of world.with('isXP', 'position', 'velocity')) {
-            const dx = player.position.x - gem.position.x;
-            const dz = player.position.z - gem.position.z;
-            const inv = 1 / (Math.hypot(dx, dz) || 1);
-            gem.velocity.x = dx * inv * suck;
-            gem.velocity.z = dz * inv * suck;
-          }
-          break;
-        }
-        case 'ghost': {
-          // Continuous phase: existing i-frame checks make the player
-          // untouchable (contact, projectiles, shockwaves) and RenderSystem's
-          // invuln blink doubles as the phase visual.
-          if (player.invulnTimer === undefined || player.invulnTimer < 0.25) {
-            player.invulnTimer = 0.25;
-          }
-          break;
-        }
+    if ((p.ultimateTime ?? 0) > 0 && alive && !p.away) channelAbility(scene, p, dt, authority);
+    if (authority && (p.ultimateTime ?? 0) > 0) {
+      p.ultimateTime = Math.max(0, (p.ultimateTime ?? 0) - dt);
+      if (p.ultimateTime === 0) {
+        p.ultimateEffect = '';
+        p.ultimateEcho = false;
       }
     }
+    if (p.isLocalPlayer && authority) syncLocalOverload(p);
   }
-
-  // 3. Falling Edge (Deactivation check from external means)
-  if (!isActive && wasOverloadActive) {
-    deactivateOverload(scene, player);
-  }
-}
-
-function deactivateOverload(scene: THREE.Scene, player: { stats?: { armor: number } }) {
-  wasOverloadActive = false;
-  uiState.overloadActive = false;
-  uiState.overloadTimer = 0;
-  uiState.fluxEffect = '';
-
-  if (railBubbleMesh) {
-    scene.remove(railBubbleMesh);
-    railBubbleMesh = null;
-  }
-  if (novaWellMesh) {
-    scene.remove(novaWellMesh);
-    novaWellMesh = null;
-  }
-  if (titanArmorApplied) {
-    if (player.stats) player.stats.armor -= 5;
-    titanArmorApplied = false;
+  for (const [p, c] of channels) {
+    if ((p.ultimateTime ?? 0) > 0 && !p.away && p.id !== undefined && world.get(p.id) === p)
+      continue;
+    c.mesh?.removeFromParent();
+    channels.delete(p);
   }
 }

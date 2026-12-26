@@ -1,7 +1,14 @@
+/** A quick first draft, then rising costs as waves start dropping stronger gems.
+ * Level one costs 10 XP. Levels 10, 20 and 30 cost 101, 269 and 507. */
+export function xpToAdvance(level: number) {
+  const earned = Math.max(0, Math.floor(level) - 1);
+  return Math.round(10 + 7 * earned + 0.35 * earned * earned);
+}
+
 // --- XP MANAGER ---
 // Global XP banking system for screen-bound XP lifecycle
 // When XP shards despawn or cap is reached, XP is banked here
-// When buffer exceeds threshold, spawns a large shard near player
+// A delivery pays up to one level, capped at 500 raw XP.
 
 // --- CONSTANTS ---
 export const XP_TIERS = {
@@ -14,15 +21,14 @@ export const XP_TIERS = {
 export const MAX_ACTIVE_XP = 600;
 export const XP_DESPAWN_RADIUS_SQ = 40 * 40;
 
-// Bank delivery - spawn large shard when buffer exceeds this
-export const XP_BANK_DELIVERY_THRESHOLD = 500;
+export const XP_BANK_INSTALLMENT = 500;
 
 // --- STATE ---
 let globalXPBuffer = 0;
 
 // --- BANKING API ---
 export function bankXP(value: number): void {
-  globalXPBuffer += value;
+  if (Number.isFinite(value) && value > 0) globalXPBuffer += value;
 }
 
 export function withdrawXP(amount: number): number {
@@ -31,23 +37,12 @@ export function withdrawXP(amount: number): number {
   return withdrawn;
 }
 
-export function withdrawAllXP(): number {
-  const amount = globalXPBuffer;
-  globalXPBuffer = 0;
-  return amount;
-}
-
 export function getBufferedXP(): number {
   return globalXPBuffer;
 }
 
 export function resetXPBuffer(): void {
   globalXPBuffer = 0;
-}
-
-// Check if bank should deliver XP (threshold reached)
-export function shouldDeliverBankedXP(): boolean {
-  return globalXPBuffer >= XP_BANK_DELIVERY_THRESHOLD;
 }
 
 // --- TIER HELPERS ---

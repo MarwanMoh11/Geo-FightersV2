@@ -1,14 +1,19 @@
+import { saveRunRecord, type RunRecord } from '../core/runHistory';
+import { runScore } from '../../shared/scoring.js';
 import { world } from '../core/world';
 import { setGameState } from '../core/GameState';
 import { broadcastGameEvent } from '../core/network';
 import { uiState, announce } from '../core/UIState.svelte.ts';
 import { stopMusic, playExplosion, playGameOver, playVictory, playLevelUp } from '../core/audio';
-import { addTrauma } from './CameraSystem';
 import { recordRunEnd, bankRunCredits } from '../core/ProgressManager';
 import { onRunEnded } from '../core/DailyManager';
 import { submitRunToLeaderboard } from '../core/leaderboard';
 import { isRewardedAvailable } from '../core/portal';
-import { dlog } from '../core/debug';
+import { getGameTime } from './ChestSystem';
+import { clearResumeTicket } from '../core/net/party';
+import { capturePlayers } from '../core/net/players';
+import { resetBreachDiveSystem } from './BreachDiveSystem';
+import { resetUpgradeState } from './UpgradeSystem';
 
 export let isGameOver = false;
 export let isVictory = false;
@@ -20,9 +25,12 @@ export function resetGameFlags(): void {
 }
 
 function captureFinalStats() {
-  const player = world.with('isPlayer', 'level', 'score').first;
+  const player = world.with('isLocalPlayer', 'level', 'score').first;
   uiState.level = player?.level || uiState.level;
-  uiState.score = player?.score || uiState.score;
+  uiState.kills = player?.kills ?? uiState.kills;
+  if (!uiState.isMultiplayer || uiState.isHost) uiState.gameTime = getGameTime();
+  uiState.score = runScore(uiState.gameTime, uiState.kills, isVictory);
+  if (player) player.score = uiState.score;
 }
 
 /**
@@ -58,6 +66,7 @@ export function reviveSecondChance(): void {
     return;
   }
   player.health.current = Math.ceil(player.health.max * 0.5);
+  player.downedBy = undefined;
   player.invulnTimer = 3.0; // breathing room while the horde re-converges
   uiState.health = { current: player.health.current, max: player.health.max };
 
@@ -75,7 +84,6 @@ export function reviveSecondChance(): void {
     enemy.stunTimer = Math.max(enemy.stunTimer || 0, 2.0);
   }
 
-  addTrauma(0.6);
   playExplosion();
   playLevelUp();
   announce('SECOND CHANCE — BACK ONLINE');
@@ -100,85 +108,102 @@ export function declineSecondChance(): void {
   triggerGameOver();
 }
 
-/**
- * Trigger the game-over sequence: record stats, submit to leaderboard,
- * play death effects, and transition to the GAME_OVER state.
- */
-export function triggerGameOver() {
-  if (isGameOver || isVictory) return; // Prevent double trigger
+/** Read the final local loadout before the party leaves or daily mode resets.
+ * Copy the slots so the next run cannot modify the displayed report. */
+function recordLoadout() {
+  const p = world.with('isLocalPlayer').first;
+  if (!p) return;
+  const report: RunRecord = {
+    at: Date.now(),
+    fighter: p.character ?? uiState.selectedCharacter,
+    mode: uiState.isMultiplayer
+      ? 'coop'
+      : uiState.isDailyRun
+        ? 'daily'
+        : uiState.endlessMode
+          ? 'endless'
+          : 'solo',
+    arena: uiState.isDailyRun ? 'pit' : uiState.arenaId,
+    corruption: uiState.corruption,
+    victory: isVictory,
+    cause: p.health && p.health.current <= 0 ? p.downedBy : undefined,
+    time: Math.floor(uiState.gameTime),
+    score: uiState.score,
+    level: uiState.level,
+    kills: uiState.kills,
+    combo: p.bestCombo ?? uiState.bestCombo,
+    damage: Math.round(p.runDamage ?? 0),
+    protocol: uiState.activeProtocolId,
+    weapons: (p.weaponSlots ?? []).map(({ weaponId, level }) => ({ weaponId, level })),
+    passives: (p.passiveSlots ?? []).map(({ passiveId, level }) => ({ passiveId, level })),
+    exploits: (p.exploitSlots ?? []).flatMap((e) => (e ? [e.id] : [])),
+  };
+  uiState.lastRun = report;
+  saveRunRecord(report);
+}
+
+/** One settlement path for extraction, death, a party result, and a recovered
+ * result. No payout is committed until the player actually leaves the arena. */
+export function finishRun(won: boolean) {
+  if (isGameOver) return;
   isGameOver = true;
-
-  // Co-op: the host decides the run is over (all players down) and tells
-  // every client so their game-over screens open in sync. No-op otherwise.
-  broadcastGameEvent('game-over');
-
+  isVictory = won;
+  uiState.isVictory = won;
   captureFinalStats();
-  // Dying in endless mode still counts as a victory — the 10:00 win already
-  // happened; endless is a bonus score chase.
-  uiState.isVictory = uiState.endlessMode;
-  recordRunEnd(uiState.gameTime, uiState.level, uiState.endlessMode);
-  // Pay the run out BEFORE onRunEnded(), so a daily quest reward lands on top
-  // of the banked total rather than being wiped by the wallet write.
-  uiState.lastPayout = bankRunCredits(uiState.gameTime, uiState.level, uiState.endlessMode);
+  if (uiState.isMultiplayer) {
+    clearResumeTicket();
+    if (uiState.isHost)
+      broadcastGameEvent(won ? 'victory' : 'game-over', {
+        time: uiState.gameTime,
+        players: capturePlayers(true),
+      });
+  }
+  uiState.isGameOver = true;
+  uiState.showVictoryChoice =
+    uiState.showSecondChance =
+    uiState.showChestCeremony =
+    uiState.showProtocolChoice =
+      false;
+  uiState.showGrimoire = uiState.showRecords = uiState.showSettings = uiState.showHowTo = false;
+  uiState.exploitTutorial = null;
+  uiState.breach = null;
+  uiState.breachPrompt = null;
+  if (uiState.dive) resetBreachDiveSystem();
+  resetUpgradeState();
+  recordRunEnd(uiState.gameTime, uiState.level, won);
+  uiState.lastPayout = bankRunCredits(uiState.gameTime, uiState.level, won);
+  recordLoadout();
   onRunEnded();
   submitRunToLeaderboard();
-
-  // Let the death land: explosion + heavy shake, music cuts out, somber sting
-  addTrauma(1.0);
-  playExplosion();
-  stopMusic();
-  playGameOver();
-
-  // Drive the Svelte GameOverModal via the state machine
+  if (!won) {
+    playExplosion();
+    stopMusic();
+    playGameOver();
+  } else if (uiState.isMultiplayer) playVictory();
   setGameState('GAME_OVER');
 }
 
-/**
- * Trigger the victory sequence: offer endless mode choice or end the run as a win.
- */
+export function triggerGameOver() {
+  if (uiState.isMultiplayer && !uiState.isHost) return;
+  finishRun(uiState.endlessMode);
+}
+
 export function triggerVictory() {
-  if (isGameOver || isVictory) return;
-
-  captureFinalStats();
-  recordRunEnd(uiState.gameTime, uiState.level, true);
-  playVictory();
-
-  // First victory moment: offer to stay in the system (endless mode) instead
-  // of ending immediately. The choice modal pauses via the same flag the
-  // upgrade screen uses; resolveVictoryChoice() continues or ends the run.
-  // Co-op skips the choice — one player picking endless while others wait
-  // would desync the party, so a shared win extracts everyone together.
-  if (!uiState.endlessMode && !uiState.isMultiplayer) {
-    uiState.showVictoryChoice = true;
+  if (isGameOver || uiState.showVictoryChoice || uiState.endlessMode) return;
+  if (uiState.isMultiplayer) {
+    if (uiState.isHost) finishRun(true);
     return;
   }
-
-  endRunAsVictory();
-}
-
-/** Player chose to extract (or died in endless): finish the run as a win. */
-export function endRunAsVictory() {
-  if (isGameOver || isVictory) return;
-  isVictory = true;
-  isGameOver = true; // Also stop game loop
-
   captureFinalStats();
-  uiState.isVictory = true;
-  uiState.lastPayout = bankRunCredits(uiState.gameTime, uiState.level, true);
-  onRunEnded();
-  submitRunToLeaderboard();
-  setGameState('GAME_OVER');
-
-  dlog('[VICTORY] Player survived the corruption!');
+  playVictory();
+  uiState.showVictoryChoice = true;
 }
 
-/** Called by the victory-choice modal. */
 export function resolveVictoryChoice(stay: boolean) {
+  if (!uiState.showVictoryChoice || isGameOver) return;
   uiState.showVictoryChoice = false;
   if (stay) {
     uiState.endlessMode = true;
     announce('ENDLESS MODE — SURVIVE');
-  } else {
-    endRunAsVictory();
-  }
+  } else finishRun(true);
 }
